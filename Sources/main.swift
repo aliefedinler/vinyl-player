@@ -5,10 +5,13 @@
 import Cocoa
 import WebKit
 import ImageIO
+import ServiceManagement
 
 let spotifyBundleID = "com.spotify.client"
 let artWidth = 150   // canvas size in art pixels, incl. the 2px drop shadow (see index.html)
 let artHeight = 80
+let miniArtWidth = 82   // mini mode shows only the turntable: its 80 columns plus the shadow
+let turntableStyles = ["album", "wood", "chrome", "black"]
 
 // MARK: - Spotify over AppleScript
 
@@ -31,6 +34,9 @@ struct Snapshot {
     var state = "stopped"
     var track: Track?
     var position: Double = 0
+    var volume: Int?        // 0...100
+    var shuffling: Bool?
+    var repeating: Bool?
 }
 
 /// Every Apple event to Spotify takes 30 to 200 ms, so this class is used only from
@@ -79,7 +85,19 @@ final class Spotify {
                 try
                   set tdur to duration of t
                 end try
-                return {ps, tid, tname, tartist, talbum, tart, tdur, player position}
+                set vol to -1
+                set shuf to false
+                set rep to false
+                try
+                  set vol to sound volume
+                end try
+                try
+                  set shuf to shuffling
+                end try
+                try
+                  set rep to repeating
+                end try
+                return {ps, tid, tname, tartist, talbum, tart, tdur, player position, vol, shuf, rep}
               end tell
             end timeout
             """)
@@ -107,6 +125,12 @@ final class Spotify {
             duration: d.atIndex(7)?.doubleValue ?? 0
         )
         snap.position = d.atIndex(8)?.doubleValue ?? 0
+        if d.numberOfItems >= 11 {
+            let vol = Int(d.atIndex(9)?.int32Value ?? -1)
+            snap.volume = (0...100).contains(vol) ? vol : nil
+            snap.shuffling = d.atIndex(10)?.booleanValue
+            snap.repeating = d.atIndex(11)?.booleanValue
+        }
         return snap
     }
 
@@ -135,6 +159,7 @@ final class PlayerWebView: WKWebView {
     var contextMenu: (() -> NSMenu)?
     var onResizeDrag: ((NSEvent) -> Void)?
     var onMagnify: ((NSEvent) -> Void)?
+    var gripMinX: CGFloat = 138   // the resize grip's left edge, in art pixels
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
@@ -142,7 +167,7 @@ final class PlayerWebView: WKWebView {
         let p = convert(event.locationInWindow, from: nil)
         let y = isFlipped ? p.y : bounds.height - p.y
         let art = NSPoint(x: p.x / pixelScale, y: y / pixelScale)
-        if art.x >= 138, art.y >= 72, let onResizeDrag {   // resize grip, bottom-right corner
+        if art.x >= gripMinX, art.y >= 72, let onResizeDrag {   // resize grip, bottom-right corner
             onResizeDrag(event)
         } else if controlRegions.contains(where: { $0.contains(art) }) {
             super.mouseDown(with: event)
@@ -207,6 +232,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         get { defaults.object(forKey: "keepOnTop") as? Bool ?? true }
         set { defaults.set(newValue, forKey: "keepOnTop") }
     }
+    private var mini: Bool {
+        get { defaults.bool(forKey: "mini") }
+        set { defaults.set(newValue, forKey: "mini") }
+    }
+    private var style: String {
+        get { turntableStyles.contains(defaults.string(forKey: "style") ?? "") ? defaults.string(forKey: "style")! : "album" }
+        set { defaults.set(newValue, forKey: "style") }
+    }
+    private var menuBar: Bool {
+        get { defaults.bool(forKey: "menuBar") }
+        set { defaults.set(newValue, forKey: "menuBar") }
+    }
+    /// Window width in art pixels: the whole player, or only the turntable in mini mode.
+    private var artW: Int { mini ? miniArtWidth : artWidth }
+
+    private var lastSnap = Snapshot()
+    private var lastSnapAt = Date()
+    private let spotifyWeb = SpotifyWeb()
+    private var likedCache: [String: Bool] = [:]
+    private var likeCheckedAt: [String: Date] = [:]
+    private var likeChecking = Set<String>()
+    private var statusItem: NSStatusItem?
+    private var statusFrames: [NSImage] = []
+    private var statusStep = 0
+    private var statusTimer: Timer?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         buildMainMenu()
@@ -217,7 +267,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         config.mediaTypesRequiringUserActionForPlayback = []
 
         if let start = savedScreen() ?? screenUnderMouse() ?? NSScreen.main { scale = scaleFor(start) }
-        let size = NSSize(width: artWidth * scale, height: artHeight * scale)
+        let size = NSSize(width: artW * scale, height: artHeight * scale)
         window = PlayerWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless],
                               backing: .buffered, defer: false)
         window.isOpaque = false
@@ -235,6 +285,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         web.contextMenu = { [unowned self] in self.makeMenu() }
         web.onResizeDrag = { [unowned self] event in self.resizeDrag(event) }
         web.onMagnify = { [unowned self] event in self.pinchResize(event) }
+        web.gripMinX = CGFloat(artW - 12)
         window.contentView = web
 
         placeWindow()
@@ -257,6 +308,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         }
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+
+        spotifyWeb.onChange = { [weak self] in
+            guard let self else { return }
+            self.likedCache.removeAll(); self.likeCheckedAt.removeAll()
+            if let id = self.lastSnap.track?.id { self.refreshLiked(id, force: true) }
+            self.pushState()
+        }
+        spotifyWeb.onError = { [weak self] text in self?.showProblem("Likes", text) }
+        if menuBar { setMenuBar(true) }
 
         timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in self?.poll() }
         if let path = ProcessInfo.processInfo.environment["VINYL_SNAPSHOT"] { scheduleSnapshot(to: path) }
@@ -314,7 +374,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
 
     private func maxScale(on screen: NSScreen?) -> Int {
         guard let vf = (screen ?? NSScreen.main)?.visibleFrame else { return 4 }
-        return max(2, min(16, Int(vf.width / CGFloat(artWidth)), Int(vf.height / CGFloat(artHeight))))
+        return max(2, min(16, Int(vf.width / CGFloat(artW)), Int(vf.height / CGFloat(artHeight))))
     }
 
     /// The size saved for a screen, or about a fifth of its width the first time.
@@ -341,7 +401,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         }
         scale = s
         let old = window.frame
-        let size = NSSize(width: CGFloat(artWidth * s), height: CGFloat(artHeight * s))
+        let size = NSSize(width: CGFloat(artW * s), height: CGFloat(artHeight * s))
         var frame = NSRect(x: old.minX, y: old.maxY - size.height, width: size.width, height: size.height)
         if let vf = screen?.visibleFrame { frame = constrain(frame, to: vf) }
         window.setFrame(frame, display: true)
@@ -360,7 +420,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             let p = window.convertPoint(toScreen: event.locationInWindow)
             let width = p.x + grabX - window.frame.minX
             let height = window.frame.maxY - (p.y - grabY)
-            let target = Int(((width / CGFloat(artWidth) + height / CGFloat(artHeight)) / 2).rounded())
+            let target = Int(((width / CGFloat(artW) + height / CGFloat(artHeight)) / 2).rounded())
             if target != scale { setScale(target) }
             if event.type == .leftMouseUp { break }
         }
@@ -400,7 +460,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         if move, let target = screenUnderMouse() ?? NSScreen.main {
             let s = scaleFor(target)
             let mouse = NSEvent.mouseLocation
-            let size = NSSize(width: CGFloat(artWidth * s), height: CGFloat(artHeight * s))
+            let size = NSSize(width: CGFloat(artW * s), height: CGFloat(artHeight * s))
             let frame = NSRect(x: mouse.x - size.width / 2, y: mouse.y - size.height / 2, width: size.width, height: size.height)
             scale = s
             window.setFrame(constrain(frame, to: target.visibleFrame), display: true)
@@ -416,11 +476,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
 
     /// Debug aid: VINYL_SNAPSHOT=/path/shot.png saves the player as an image 6 seconds after launch.
     private func scheduleSnapshot(to path: String) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in   // start-up done: measure from here
+            self?.web.evaluateJavaScript("window.VinylDebug && VinylDebug.resetGap()", completionHandler: nil)
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in
             guard let self else { return }
-            let running = self.spotify.isRunning
-            let snap = self.spotifyQueue.sync { self.spotify.snapshot(running: running) }
-            FileHandle.standardError.write("Vinyl state: running=\(snap.running) authorized=\(snap.authorized) state=\(snap.state) track=\(snap.track?.name ?? "-") pos=\(snap.position)\n".data(using: .utf8)!)
+            // The last read, not a fresh one: reading Spotify here would stall the frames being measured.
+            let snap = self.lastSnap
+            FileHandle.standardError.write("Vinyl state: running=\(snap.running) authorized=\(snap.authorized) state=\(snap.state) track=\(snap.track?.name ?? "-") pos=\(snap.position) volume=\(snap.volume.map(String.init) ?? "-") shuffle=\(snap.shuffling.map(String.init) ?? "-") repeat=\(snap.repeating.map(String.init) ?? "-")\n".data(using: .utf8)!)
             FileHandle.standardError.write("Vinyl window: occlusion visible=\(self.window.occlusionState.contains(.visible)) frame=\(self.window.frame)\n".data(using: .utf8)!)
             self.web.evaluateJavaScript("VinylDebug.info()") { info, _ in
                 FileHandle.standardError.write("Vinyl page: \(info ?? "-")\n".data(using: .utf8)!)
@@ -502,14 +565,109 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         }
         ensureArt(snap.track?.artUrl)
         recents.forEach { ensureArt($0.artUrl) }
+        if let id = snap.track?.id { refreshLiked(id) }
+        lastSnap = snap
+        lastSnapAt = Date()
+        pushState()
+        updateStatusItem()
+    }
 
+    /// Sends the latest Spotify state to the page, with the position moved on to now.
+    private func pushState() {
+        let snap = lastSnap
+        let elapsed = snap.state == "playing" ? Date().timeIntervalSince(lastSnapAt) : 0
         var message: [String: Any] = [
             "type": "state", "running": snap.running, "authorized": snap.authorized,
-            "state": snap.state, "position": snap.position,
-            "recents": recents.map(\.json),
+            "state": snap.state, "position": snap.position + elapsed,
+            "recents": recents.map(\.json), "likeConnected": spotifyWeb.isConnected,
         ]
         message["track"] = snap.track?.json ?? NSNull()
+        message["volume"] = snap.volume ?? NSNull()
+        message["shuffle"] = snap.shuffling ?? NSNull()
+        message["repeat"] = snap.repeating ?? NSNull()
+        message["liked"] = snap.track.flatMap { likedCache[$0.id] } ?? NSNull()
         sendToPage(message)
+    }
+
+    // MARK: Likes
+
+    /// Asks Spotify whether a song is liked: when it first plays, then at most every 15 seconds,
+    /// so a like made in Spotify itself shows up here too.
+    private func refreshLiked(_ id: String, force: Bool = false) {
+        guard spotifyWeb.isConnected, id.hasPrefix("spotify:track:"), !likeChecking.contains(id) else { return }
+        if !force, let at = likeCheckedAt[id], Date().timeIntervalSince(at) < 15 { return }
+        likeCheckedAt[id] = Date()
+        likeChecking.insert(id)
+        spotifyWeb.isSaved(id) { [weak self] saved in
+            guard let self else { return }
+            self.likeChecking.remove(id)
+            if let saved, self.likedCache[id] != saved { self.likedCache[id] = saved; self.pushState() }
+        }
+    }
+
+    private func setLiked(_ id: String, _ on: Bool) {
+        guard spotifyWeb.isConnected, id.hasPrefix("spotify:track:") else { return }
+        likedCache[id] = on
+        likeCheckedAt[id] = Date()
+        pushState()
+        spotifyWeb.setSaved(id, on) { [weak self] ok in
+            guard let self, !ok else { return }
+            self.likedCache[id] = !on
+            self.pushState()
+            self.showProblem("Likes", "Spotify did not save that change. If this keeps happening, your Spotify developer app may need you added under User Management, and Spotify requires its owner to have Premium.")
+        }
+    }
+
+    /// Asks for the Client ID of the user's own Spotify developer app, then starts the sign-in.
+    private func showLikeSetup() {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "Connect Spotify for likes"
+        alert.informativeText = """
+        Liking a song needs the Spotify Web API, and that needs a developer app of your own. It is free, but Spotify requires its owner to have Premium.
+
+        1. Click Open Dashboard, sign in and create an app. Tick Web API.
+        2. Add the redirect URI below to the app.
+        3. Copy the app's Client ID, paste it here and click Connect. Your browser opens so you can approve.
+        """
+        let box = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 100))
+        let uriLabel = NSTextField(labelWithString: "Redirect URI")
+        uriLabel.frame = NSRect(x: 0, y: 78, width: 320, height: 18)
+        let uriField = NSTextField(string: SpotifyWeb.redirectURI)
+        uriField.isEditable = false
+        uriField.isSelectable = true
+        uriField.frame = NSRect(x: 0, y: 54, width: 320, height: 22)
+        let idLabel = NSTextField(labelWithString: "Client ID")
+        idLabel.frame = NSRect(x: 0, y: 28, width: 320, height: 18)
+        let idField = NSTextField(string: spotifyWeb.clientID ?? "")
+        idField.placeholderString = "Paste the Client ID"
+        idField.frame = NSRect(x: 0, y: 4, width: 320, height: 22)
+        [uriLabel, uriField, idLabel, idField].forEach(box.addSubview)
+        alert.accessoryView = box
+        alert.addButton(withTitle: "Connect")
+        alert.addButton(withTitle: "Open Dashboard")
+        alert.addButton(withTitle: "Cancel")
+        alert.window.initialFirstResponder = idField
+        let answer = alert.runModal()
+        if answer == .alertSecondButtonReturn {
+            if let url = URL(string: "https://developer.spotify.com/dashboard") { NSWorkspace.shared.open(url) }
+            DispatchQueue.main.async { [weak self] in self?.showLikeSetup() }
+            return
+        }
+        guard answer == .alertFirstButtonReturn else { return }
+        let id = idField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard id.range(of: "^[A-Za-z0-9]{16,64}$", options: .regularExpression) != nil else {
+            showProblem("Likes", "That does not look like a Client ID. It is a string of letters and digits on your Spotify app's page.")
+            return
+        }
+        spotifyWeb.connect(clientID: id)
+    }
+
+    private func showProblem(_ title: String, _ text: String) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = text
+        alert.runModal()
     }
 
     private func sendToPage(_ message: [String: Any]) {
@@ -519,7 +677,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     }
 
     private func sendSettings() {
-        sendToPage(["type": "settings", "scale": scale, "crackle": crackle])
+        sendToPage(["type": "settings", "scale": scale, "crackle": crackle, "mini": mini, "style": style, "menuBar": menuBar])
     }
 
     // MARK: Album art (downloaded here, shrunk to 64x64, handed to the page as a data URL)
@@ -605,6 +763,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             let levels = ["off", "soft", "loud"]
             crackle = levels[((levels.firstIndex(of: crackle) ?? 1) + 1) % levels.count]
             sendSettings()
+        case "volume":
+            if let v = body["value"] as? Double, v.isFinite { command("set sound volume to \(Int(min(100, max(0, v.rounded()))))") }
+        case "shuffle":
+            if let on = body["on"] as? Bool { command("set shuffling to \(on)") }
+        case "repeat":
+            if let on = body["on"] as? Bool { command("set repeating to \(on)") }
+        case "like":
+            if let id = body["id"] as? String, let on = body["on"] as? Bool,
+               id.range(of: "^spotify:track:[A-Za-z0-9]+$", options: .regularExpression) != nil { setLiked(id, on) }
+        case "likeSetup":
+            DispatchQueue.main.async { [weak self] in self?.showLikeSetup() }
+        case "toggleMini":
+            setMini(!mini)
+        case "cycleStyle":
+            setStyle(turntableStyles[((turntableStyles.firstIndex(of: style) ?? 0) + 1) % turntableStyles.count])
+        case "close":
+            if menuBar { window.orderOut(nil) } else { NSApp.terminate(nil) }
         case "bigger":
             setScale(scale + 1)
         case "smaller":
@@ -639,6 +814,118 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         window.level = on ? .floating : .normal
     }
 
+    /// Mini mode hides the info panel; the window keeps its top-left corner and size step.
+    private func setMini(_ on: Bool) {
+        mini = on
+        web.gripMinX = CGFloat(artW - 12)
+        setScale(scale, remember: false)
+    }
+
+    private func setStyle(_ name: String) {
+        style = name
+        sendSettings()
+    }
+
+    // MARK: Open at login
+
+    private func toggleOpenAtLogin() {
+        let service = SMAppService.mainApp
+        do {
+            if service.status == .enabled {
+                try service.unregister()
+            } else {
+                try service.register()
+                if service.status == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
+            }
+        } catch {
+            showProblem("Open at login", "macOS did not accept the change: \(error.localizedDescription)")
+        }
+    }
+
+    // MARK: Menu bar mode
+
+    /// In menu bar mode Vinyl lives in the menu bar instead of the Dock: a small record there
+    /// spins while music plays; click it to show or hide the player, right-click for the menu.
+    private func setMenuBar(_ on: Bool) {
+        menuBar = on
+        if on {
+            if statusItem == nil {
+                if statusFrames.isEmpty { statusFrames = (0..<8).map(Self.recordIcon) }
+                let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+                item.button?.image = statusFrames[0]
+                item.button?.target = self
+                item.button?.action = #selector(statusItemClicked(_:))
+                item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
+                statusItem = item
+            }
+            NSApp.setActivationPolicy(.accessory)
+        } else {
+            if let item = statusItem { NSStatusBar.system.removeStatusItem(item) }
+            statusItem = nil
+            NSApp.setActivationPolicy(.regular)
+            if !window.isVisible { summon(move: false) }
+        }
+        updateStatusItem()
+        sendSettings()
+    }
+
+    @objc private func statusItemClicked(_ sender: Any?) {
+        let event = NSApp.currentEvent
+        if event?.type == .rightMouseUp || event?.modifierFlags.contains(.control) == true {
+            statusItem?.menu = makeMenu()
+            statusItem?.button?.performClick(nil)   // shows the menu
+            statusItem?.menu = nil                  // so the next left click toggles again
+            return
+        }
+        if window.isVisible { window.orderOut(nil) } else { summon(move: !isOnAnyScreen()) }
+    }
+
+    /// Spins the menu bar record while Spotify plays (8 frames a second), still otherwise.
+    private func updateStatusItem() {
+        guard let item = statusItem else { statusTimer?.invalidate(); statusTimer = nil; return }
+        let t = lastSnap.track
+        item.button?.toolTip = t.map { "\($0.name) - \($0.artist)" } ?? "Vinyl"
+        let spinning = lastSnap.running && lastSnap.state == "playing"
+        if spinning, statusTimer == nil {
+            statusTimer = Timer.scheduledTimer(withTimeInterval: 0.125, repeats: true) { [weak self] _ in
+                guard let self, let item = self.statusItem else { return }
+                self.statusStep = (self.statusStep + 1) % self.statusFrames.count
+                item.button?.image = self.statusFrames[self.statusStep]
+            }
+        } else if !spinning {
+            statusTimer?.invalidate()
+            statusTimer = nil
+        }
+    }
+
+    /// A 16-point pixel record for the menu bar; `step` turns the glint on its rim by 1/8 turn.
+    private static func recordIcon(_ step: Int) -> NSImage {
+        let n = 16, k = 2
+        let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: n * k, pixelsHigh: n * k, bitsPerSample: 8,
+                                   samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+                                   bytesPerRow: 0, bitsPerPixel: 0)!
+        rep.size = NSSize(width: n, height: n)
+        let glint = Double(step) / 8 * 2 * .pi
+        for y in 0..<n {
+            for x in 0..<n {
+                let dx = Double(x) + 0.5 - 8, dy = Double(y) + 0.5 - 8, d = hypot(dx, dy)
+                var on = d <= 7.4
+                if d > 4.5 && d < 5.4 { on = false }   // groove ring around the label
+                if d < 1.3 { on = false }              // spindle hole
+                let a = atan2(sin(atan2(dy, dx) - glint), cos(atan2(dy, dx) - glint))
+                if abs(a) < 0.45 && d > 5.8 { on = false }   // the light on the rim that turns
+                guard on, let data = rep.bitmapData else { continue }   // the bitmap starts fully clear
+                for sy in 0..<k {
+                    for sx in 0..<k { data[(y * k + sy) * rep.bytesPerRow + (x * k + sx) * 4 + 3] = 255 }   // opaque black
+                }
+            }
+        }
+        let image = NSImage(size: NSSize(width: n, height: n))
+        image.addRepresentation(rep)
+        image.isTemplate = true
+        return image
+    }
+
     private func makeMenu() -> NSMenu {
         let menu = NSMenu()
         menu.addItem(MenuAction("Bigger", key: "=") { [unowned self] in self.setScale(self.scale + 1) })
@@ -648,11 +935,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         menu.addItem(size)
         menu.addItem(MenuAction("Bring Window Here") { [unowned self] in self.summon(move: true) })
         menu.addItem(.separator())
+        menu.addItem(MenuAction("Mini mode", checked: mini) { [unowned self] in self.setMini(!self.mini) })
+        let styles = NSMenu()
+        let styleNames = ["album": "Album colors", "wood": "Wood", "chrome": "Chrome", "black": "Black"]
+        for name in turntableStyles {
+            styles.addItem(MenuAction(styleNames[name] ?? name, checked: style == name) { [unowned self] in self.setStyle(name) })
+        }
+        let styleItem = NSMenuItem(title: "Turntable", action: nil, keyEquivalent: "")
+        styleItem.submenu = styles
+        menu.addItem(styleItem)
+        menu.addItem(.separator())
         menu.addItem(MenuAction("Sounds off", checked: crackle == "off") { [unowned self] in self.setCrackle("off") })
         menu.addItem(MenuAction("Sounds soft", checked: crackle == "soft") { [unowned self] in self.setCrackle("soft") })
         menu.addItem(MenuAction("Sounds loud", checked: crackle == "loud") { [unowned self] in self.setCrackle("loud") })
         menu.addItem(.separator())
         menu.addItem(MenuAction("Keep on top", checked: keepOnTop) { [unowned self] in self.setKeepOnTop(!self.keepOnTop) })
+        let login = SMAppService.mainApp.status
+        menu.addItem(MenuAction(login == .requiresApproval ? "Open at login (approve in Settings)" : "Open at login",
+                                checked: login == .enabled) { [unowned self] in self.toggleOpenAtLogin() })
+        menu.addItem(MenuAction("Menu bar mode", checked: menuBar) { [unowned self] in self.setMenuBar(!self.menuBar) })
+        menu.addItem(.separator())
+        if spotifyWeb.isConnected {
+            menu.addItem(MenuAction("Disconnect likes") { [unowned self] in self.spotifyWeb.disconnect() })
+        } else {
+            menu.addItem(MenuAction("Connect Spotify for likes…") { [unowned self] in self.showLikeSetup() })
+        }
         menu.addItem(MenuAction("Open Spotify") { [unowned self] in self.openSpotify() })
         menu.addItem(.separator())
         menu.addItem(MenuAction("Quit Vinyl") { NSApp.terminate(nil) })
@@ -693,5 +1000,6 @@ extension AppDelegate: NSMenuDelegate {
 let app = NSApplication.shared
 let delegate = AppDelegate()
 app.delegate = delegate
-app.setActivationPolicy(.regular)
+// In menu bar mode there is no Dock icon from the start.
+app.setActivationPolicy(UserDefaults.standard.bool(forKey: "menuBar") ? .accessory : .regular)
 app.run()

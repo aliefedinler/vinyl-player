@@ -5,7 +5,7 @@ cd "$(dirname "$0")"
 APP="build/Vinyl.app"
 rm -rf "$APP" build/AppIcon.iconset
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/web"
-swiftc -O -target arm64-apple-macos13.0 -o "$APP/Contents/MacOS/Vinyl" Sources/main.swift
+swiftc -O -target arm64-apple-macos13.0 -o "$APP/Contents/MacOS/Vinyl" Sources/*.swift
 cp Info.plist "$APP/Contents/Info.plist"
 cp web/index.html "$APP/Contents/Resources/web/"
 swift tools/make_icon.swift build/AppIcon.iconset

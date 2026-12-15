@@ -9,6 +9,8 @@
   body { -webkit-user-select: none; user-select: none; cursor: default; }
   canvas { display: block; image-rendering: pixelated; touch-action: none; }
   body.app canvas { width: 100vw !important; height: 100vh !important; }
+  /* Mini mode: the window shows only the turntable, the left 82 of the canvas's 150 columns. */
+  body.app.mini canvas { width: calc(100vw * 150 / 82) !important; }
   body.demo { background: #3a3a44; padding: 40px; }
   body.demo p { font: 13px/1.5 -apple-system, sans-serif; color: #bbb; margin: 16px 0 0; }
 </style>
@@ -32,6 +34,11 @@
   const BAR = { x: 82, y: 37, w: 63, h: 3 };
   const SLV = { x: 82, y: 60, s: 11, step: 13, n: 5 };
   const CLOSE = { x: 140, y: 3 };
+  const SHUF = { x: 3, y: 3 }, RPT = { x: 3, y: 10 };   // shuffle and repeat switches (7x5 icons)
+  const KNOB = { x: 71, y: 66, r: 4 };                  // volume knob, bottom right of the plinth
+  const HEART = { x: 110, y: 42 };                      // like button (7x6), between the times
+  const MINI_FW = 80;                                   // frame width in mini mode: turntable only
+  const STYLES = { wood: [112, 66, 36], chrome: [172, 174, 184], black: [24, 24, 28] };   // plinth colours
   const FONT = '10px "Pixelify Sans"';
   const OMEGA = Math.PI * 2 * (100 / 3) / 60; // 33 1/3 rpm
   const REST = Math.PI / 2;                   // arm pointing straight down
@@ -39,7 +46,7 @@
   const TAU = Math.PI * 2;
 
   // Regions where a mouse-down is a control, not a window drag (sent to the app).
-  const CONTROL_REGIONS = [[1, 1, PLINTH_X1, FH - 2], [81, 33, 66, 12], [80, 57, 67, 17], [136, 0, 12, 11]];
+  const CONTROL_REGIONS = [[1, 1, PLINTH_X1, FH - 2], [81, 33, 66, 16], [80, 57, 67, 17], [136, 0, 12, 11]];
 
   // ---------------------------------------------------------------------------
   // Helpers
@@ -78,7 +85,12 @@
   const buf = new Uint32Array(frame.data.buffer);
   const IN_APP = !!(window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.vinyl);
   if (IN_APP) document.body.classList.add('app');   // the app sizes the window; the canvas fills it
-  function setScale(s) { if (IN_APP) return; cv.style.width = W * s + 'px'; cv.style.height = H * s + 'px'; }
+  let curScale = 2, MINI = false, STYLE = 'album', MENUBAR = false;   // settings from the app
+  function setScale(s) {
+    if (IN_APP) return;
+    curScale = s; cv.style.width = W * s + 'px'; cv.style.height = H * s + 'px';
+    cv.style.clipPath = MINI ? `inset(0 ${(W - MINI_FW - 2) * s}px 0 0)` : '';
+  }
   setScale(2);
 
   function px(x, y, c) { x |= 0; y |= 0; if (x < 0 || y < 0 || x >= W || y >= H) return; buf[y * W + x] = c; }
@@ -124,6 +136,17 @@
         if (gph.charCodeAt(r * 3 + q) === 49 && x + k * 4 + q < clipX1) px(x + k * 4 + q, y + r, c);
       }
     }
+  }
+
+  const ICONS = {
+    shuffle: ['XX...XX', '..X.XX.', '...X...', '..X.XX.', 'XX...XX'],
+    repeat: ['.XXXXX.', 'X.....X', 'X...XXX', 'X....X.', '.XXX...'],
+    heart: ['.XX.XX.', 'XXXXXXX', 'XXXXXXX', '.XXXXX.', '..XXX..', '...X...'],
+    heartOff: ['.XX.XX.', 'X..X..X', 'X.....X', '.X...X.', '..X.X..', '...X...'],
+  };
+  function icon(name, x, y, c) {
+    const rows = ICONS[name];
+    for (let j = 0; j < rows.length; j++) for (let i = 0; i < rows[j].length; i++) if (rows[j][i] === 'X') px(x + i, y + j, c);
   }
 
   // ---------------------------------------------------------------------------
@@ -394,16 +417,24 @@
   // State: S = what Spotify says, D = what is drawn
   // ---------------------------------------------------------------------------
   // holdUntil: after a click here, Spotify's next report may still be the old one; trust the click until then.
-  const S = { running: false, authorized: true, state: 'stopped', track: null, pos: 0, posAt: 0, recents: [], heard: false, holdUntil: 0 };
+  // hold: the same idea for each switch, keyed by what was changed here.
+  const S = {
+    running: false, authorized: true, state: 'stopped', track: null, pos: 0, posAt: 0, recents: [], heard: false, holdUntil: 0,
+    volume: 50, shuffle: false, repeat: false, liked: null, likeOn: false,
+    hold: { volume: 0, shuffle: 0, repeat: 0, liked: 0 },
+  };
   const D = {
     track: null, present: false, ox: 0, oy: 0, theta: 0, omega: 0, arm: REST, lift: 2,
     label: defaultLabel(40), pal: DEFAULT_PAL, palFrom: DEFAULT_PAL, palTo: DEFAULT_PAL, palT: 1,
     recents: [], popAt: -9999, awaiting: false, awaitDir: '', outAt: 0, pingAt: -9999, lastRemain: 0,
+    flip: { id: null, at: -9999, dir: 1 },   // a recent sleeve turned over to show its back
+    likePop: -9999,
   };
   const seek = { active: false, angle: REST };
   // px, py: last pointer point; turn: rotation the hand made since the last frame; dist: distance it moved.
   const recDrag = { active: false, x0: 0, y0: 0, moved: false, px: 0, py: 0, turn: 0, dist: 0, speed: 0 };
   const hover = { kind: null, i: -1 };
+  const knob = { active: false, y0: 0, v0: 0, sentAt: 0 };
 
   function curPos() {
     if (!S.track) return 0;
@@ -418,6 +449,29 @@
     const a = t && ART.get(t.artUrl);
     D.label = a ? a.label : defaultLabel(hash((t && t.id) || 'x'));
     setPalette(a ? a.pal : DEFAULT_PAL);
+  }
+  const FLIP_MS = 280;
+  const flipShown = (id) => D.flip.id === id && D.flip.dir === 1 && performance.now() - D.flip.at >= FLIP_MS / 2;
+  function unflip() { if (D.flip.id && D.flip.dir === 1) { D.flip.dir = -1; D.flip.at = performance.now(); } }
+  const flippedTrack = () => (D.flip.id && D.flip.dir === 1 ? D.recents.find((r) => r.id === D.flip.id) : null);
+  const likeable = () => !MINI && S.running && S.authorized && !!S.track && /^spotify:track:/.test(S.track.id || '');
+  function setVolume(v, final) {
+    S.volume = clamp(Math.round(v), 0, 100);
+    const now = performance.now();
+    S.hold.volume = now + 900;
+    if (final || now - knob.sentAt > 70) { knob.sentAt = now; send({ cmd: 'volume', value: S.volume }); }
+  }
+  function toggleSwitch(name) {
+    if (!S.running || !S.authorized) return;
+    S[name] = !S[name]; S.hold[name] = performance.now() + 900;
+    send({ cmd: name, on: S[name] });
+  }
+  function toggleLike() {
+    if (!likeable()) return;
+    if (!S.likeOn) { send({ cmd: 'likeSetup' }); return; }
+    S.liked = !S.liked; S.hold.liked = performance.now() + 2500;
+    if (S.liked) D.likePop = performance.now();
+    send({ cmd: 'like', id: S.track.id, on: S.liked });
   }
   function syncRecents() {
     const first = D.recents[0] && D.recents[0].id;
@@ -512,9 +566,14 @@
   let C = {};
   function colors() {
     const P = D.pal, white = [255, 255, 255], black = [0, 0, 0];
+    const B = STYLES[STYLE] || P.bg, light = lum(B) > 110;   // plinth base: album colour or a fixed finish
     C = {
-      bg: packC(P.bg), bgHi: packC(mix(P.bg, white, 0.07)), bgLo: packC(mix(P.bg, black, 0.45)),
-      bevel: packC(mix(P.bg, white, 0.16)), panel: packC(P.panel), panelHi: packC(mix(P.panel, white, 0.1)),
+      bg: packC(B), bgHi: packC(mix(B, white, light ? 0.3 : 0.07)), bgLo: packC(mix(B, black, 0.45)),
+      bevel: packC(mix(B, white, light ? 0.45 : 0.16)), grain: packC(mix(B, black, light ? 0.12 : 0.28)),
+      // Switches: "off" sits just off the plinth colour, "on" is the album accent pushed clear of it.
+      ctlOff: packC(light ? mix(B, black, 0.3) : mix(B, white, 0.12)), ctlHover: light ? pack(16, 16, 20) : packC(P.text),
+      ctlOn: packC(light && lum(P.accent) > 120 ? mix(P.accent, black, 0.45) : !light && lum(P.accent) < 90 ? mix(P.accent, white, 0.35) : P.accent),
+      panel: packC(P.panel), panelHi: packC(mix(P.panel, white, 0.1)),
       panelLo: packC(mix(P.panel, black, 0.45)), line: packC(mix(P.bg, black, 0.72)),
       text: packC(P.text), dim: packC(P.dim), accent: packC(P.accent), accentLo: packC(mix(P.accent, P.panel, 0.6)),
       border: pack(7, 6, 10), shadow: pack(0, 0, 0, 85),
@@ -525,25 +584,74 @@
     };
   }
 
-  function drawFrame() {
-    buf.fill(0);
-    for (let y = 2; y < FH + 2; y++) for (let x = 2; x < FW + 2; x++) buf[y * W + x] = C.shadow;
-    for (let y = 1; y < FH - 1; y++) {
-      const t = y / FH;
-      for (let x = 1; x < PLINTH_X1; x++) buf[y * W + x] = bayer(x, y) < 0.5 - t * 0.5 ? C.bgHi : C.bg;
-      for (let x = 80; x < FW - 1; x++) buf[y * W + x] = C.panel;
-      buf[y * W + 78] = C.line; buf[y * W + 79] = C.panelHi;
+  const frameW = () => (MINI ? MINI_FW : FW);
+  const ROWN = Array.from({ length: H }, (_, y) => hash('row' + y));
+  function plinthPix(x, y) {
+    if (STYLE === 'wood') {   // wavy grain lines
+      const v = Math.sin(y * 0.62 + Math.sin(x * 0.07 + y * 0.11) * 2.4 + x * 0.015);
+      return v > 0.72 - bayer(x, y) * 0.25 ? C.grain : v < -0.93 ? C.bgHi : C.bg;
     }
-    for (let x = 1; x < FW - 1; x++) { buf[W + x] = x < 78 ? C.bevel : C.panelHi; buf[(FH - 2) * W + x] = x < 78 ? C.bgLo : C.panelLo; }
-    for (let y = 1; y < FH - 1; y++) { buf[y * W + 1] = C.bevel; buf[y * W + FW - 2] = C.panelLo; }
-    for (let x = 0; x < FW; x++) { buf[x] = C.border; buf[(FH - 1) * W + x] = C.border; }
-    for (let y = 0; y < FH; y++) { buf[y * W] = C.border; buf[y * W + FW - 1] = C.border; }
+    if (STYLE === 'chrome') { // brushed rows and a diagonal highlight
+      const band = (x + y * 1.3) % 70;
+      if (band > 12 && band < 28 && bayer(x, y) < 0.85 - Math.abs(band - 20) / 9) return C.bgHi;
+      return (ROWN[y] & 3) === 0 ? C.grain : C.bg;
+    }
+    return bayer(x, y) < 0.5 - (y / FH) * 0.5 ? C.bgHi : C.bg;   // album and black: soft top light
+  }
+  let plinthBuf = null, plinthKey = '';
+  function plinthLayer() {   // only rebuilt when the style or its colours change
+    const key = STYLE + C.bg + ':' + C.bgHi + ':' + C.grain;
+    if (key !== plinthKey) {
+      plinthKey = key; plinthBuf = new Uint32Array(W * H);
+      for (let y = 1; y < FH - 1; y++) for (let x = 1; x < PLINTH_X1; x++) plinthBuf[y * W + x] = plinthPix(x, y);
+    }
+    return plinthBuf;
+  }
+  function drawFrame() {
+    const fw = frameW(), pl = plinthLayer();
+    buf.fill(0);
+    for (let y = 2; y < FH + 2; y++) for (let x = 2; x < fw + 2; x++) buf[y * W + x] = C.shadow;
+    for (let y = 1; y < FH - 1; y++) {
+      for (let x = 1; x < PLINTH_X1; x++) buf[y * W + x] = pl[y * W + x];
+      if (!MINI) {
+        for (let x = 80; x < FW - 1; x++) buf[y * W + x] = C.panel;
+        buf[y * W + 78] = C.line; buf[y * W + 79] = C.panelHi;
+      }
+    }
+    for (let x = 1; x < fw - 1; x++) {
+      const plinth = MINI || x < 78;
+      buf[W + x] = plinth ? C.bevel : C.panelHi; buf[(FH - 2) * W + x] = plinth ? C.bgLo : C.panelLo;
+    }
+    for (let y = 1; y < FH - 1; y++) { buf[y * W + 1] = C.bevel; buf[y * W + fw - 2] = MINI ? C.bgLo : C.panelLo; }
+    for (let x = 0; x < fw; x++) { buf[x] = C.border; buf[(FH - 1) * W + x] = C.border; }
+    for (let y = 0; y < FH; y++) { buf[y * W] = C.border; buf[y * W + fw - 1] = C.border; }
     const since = performance.now() - D.pingAt;
     if (since < 1600 && Math.floor(since / 200) % 2 === 0) {   // "here I am" blink
-      for (let x = 0; x < FW; x++) { buf[x] = buf[W + x] = buf[(FH - 1) * W + x] = buf[(FH - 2) * W + x] = C.accent; }
-      for (let y = 0; y < FH; y++) { buf[y * W] = buf[y * W + 1] = buf[y * W + FW - 1] = buf[y * W + FW - 2] = C.accent; }
+      for (let x = 0; x < fw; x++) { buf[x] = buf[W + x] = buf[(FH - 1) * W + x] = buf[(FH - 2) * W + x] = C.accent; }
+      for (let y = 0; y < FH; y++) { buf[y * W] = buf[y * W + 1] = buf[y * W + fw - 1] = buf[y * W + fw - 2] = C.accent; }
     }
-    buf[0] = 0; buf[FW - 1] = 0; buf[(FH - 1) * W] = 0; buf[(FH - 1) * W + FW - 1] = C.shadow;
+    buf[0] = 0; buf[fw - 1] = 0; buf[(FH - 1) * W] = 0; buf[(FH - 1) * W + fw - 1] = C.shadow;
+  }
+
+  // Shuffle and repeat switches (top left) and the volume knob (bottom right) on the plinth.
+  function drawControls() {
+    const ok = S.running && S.authorized;
+    const col = (on, kind) => (ok && on ? C.ctlOn : hover.kind === kind ? C.ctlHover : C.ctlOff);
+    icon('shuffle', SHUF.x, SHUF.y, col(S.shuffle, 'shuffle'));
+    icon('repeat', RPT.x, RPT.y, col(S.repeat, 'repeat'));
+    px(SHUF.x + 8, SHUF.y + 2, ok && S.shuffle ? C.ctlOn : C.bgLo);   // little lamps beside the switches
+    px(RPT.x + 8, RPT.y + 2, ok && S.repeat ? C.ctlOn : C.bgLo);
+    for (let y = -5; y <= 6; y++) for (let x = -5; x <= 6; x++) {   // drop shadow, then the knob
+      if (Math.hypot(x - 1, y - 1) <= 4.3 && Math.hypot(x, y) > 4.3) px(KNOB.x + x, KNOB.y + y, C.bgLo);
+    }
+    for (let y = -5; y <= 5; y++) for (let x = -5; x <= 5; x++) {
+      const d = Math.hypot(x, y);
+      if (d <= 4.3) px(KNOB.x + x, KNOB.y + y, d > 3.4 ? C.line : x + y < -1 ? C.baseHi : C.base);
+    }
+    const a = Math.PI * 0.75 + (S.volume / 100) * Math.PI * 1.5;   // 7 o'clock (silent) to 5 o'clock (full)
+    const mark = !ok ? C.silverLo : knob.active || hover.kind === 'knob' ? C.accent : C.line;   // pointer line on the cap
+    for (let t = 1; t <= 3.2; t += 0.4) px(KNOB.x + Math.round(Math.cos(a) * t), KNOB.y + Math.round(Math.sin(a) * t), mark);
+    px(KNOB.x - 4, KNOB.y + 5, C.ctlOff); px(KNOB.x + 4, KNOB.y + 5, C.ctlOff);   // end stops
   }
 
   function drawPlatter() {
@@ -623,8 +731,13 @@
   }
 
   function statusText() {
-    if (hover.kind === 'sleeve' && D.recents[hover.i]) return 'PLAY AGAIN';
-    if (hover.kind === 'close') return 'QUIT';
+    if (knob.active || hover.kind === 'knob') return 'VOLUME ' + S.volume;
+    if (hover.kind === 'shuffle') return S.shuffle ? 'SHUFFLE ON' : 'SHUFFLE OFF';
+    if (hover.kind === 'repeat') return S.repeat ? 'REPEAT ON' : 'REPEAT OFF';
+    if (hover.kind === 'heart') return !S.likeOn ? 'SET UP LIKES' : S.liked ? 'LIKED' : 'LIKE IT';
+    if (hover.kind === 'sleeve' && D.recents[hover.i]) return flipShown(D.recents[hover.i].id) ? 'CLICK TO PLAY' : 'CLICK TO FLIP';
+    if (flippedTrack()) return 'CLICK TO PLAY';
+    if (hover.kind === 'close') return MENUBAR ? 'HIDE' : 'QUIT';
     if (hover.kind === 'grip') return 'DRAG TO RESIZE';
     if (!S.heard) return 'LOADING';
     if (!S.running) return 'SPOTIFY CLOSED';
@@ -636,7 +749,13 @@
     return S.state === 'playing' ? 'NOW SPINNING' : 'PAUSED';
   }
   function infoLines() {
-    if (hover.kind === 'sleeve' && D.recents[hover.i]) return [D.recents[hover.i].name, D.recents[hover.i].artist];
+    const backOf = (r) => [r.name, [r.album, r.artist].filter(Boolean).join(' - ')];
+    if (hover.kind === 'sleeve' && D.recents[hover.i]) {
+      const r = D.recents[hover.i];
+      return flipShown(r.id) ? backOf(r) : [r.name, r.artist];
+    }
+    const f = flippedTrack();
+    if (f) return backOf(f);
     if (!S.heard) return ['Vinyl', 'Waking up'];
     if (!S.running) return ['Open Spotify', 'Click the platter'];
     if (!S.authorized) return ['Allow control', 'Click the platter'];
@@ -674,6 +793,10 @@
     const right = hasTrack ? fmt(dur) : '-:--';
     tiny(left, BAR.x, 43, C.dim);
     tiny(right, BAR.x + BAR.w - tinyWidth(right), 43, C.dim);
+    if (likeable()) {
+      const pop = now - D.likePop < 260 ? 1 : 0, hov = hover.kind === 'heart';
+      icon(S.liked ? 'heart' : 'heartOff', HEART.x, HEART.y - pop, S.liked ? C.accent : hov ? C.text : S.likeOn ? C.dim : C.panelHi);
+    }
 
     tiny('RECENT', PX, 52, C.dim);
     for (let i = 0; i < SLV.n; i++) {
@@ -687,14 +810,32 @@
       }
       const a = ART.get(r.artUrl), tex = a ? a.sleeve : defaultSleeve(r.id);
       const edge = hover.kind === 'sleeve' && hover.i === i ? C.text : C.border;
-      fillRect(x - 1, y - 1, SLV.s + 2, SLV.s + 2, edge);
-      for (let j = 0; j < SLV.s; j++) for (let k = 0; k < SLV.s; k++) buf[(y + j) * W + x + k] = tex[j * SLV.s + k];
+      // Turning over: squeeze to a sliver and open out again showing the other side.
+      let ww = SLV.s, back = false;
+      if (D.flip.id === r.id) {
+        const t = clamp((now - D.flip.at) / FLIP_MS, 0, 1);
+        ww = Math.max(1, Math.round(SLV.s * Math.abs(Math.cos(Math.PI * t))));
+        back = D.flip.dir === 1 ? t >= 0.5 : t < 0.5;
+      }
+      const xo = x + ((SLV.s - ww) >> 1);
+      fillRect(xo - 1, y - 1, ww + 2, SLV.s + 2, edge);
+      for (let j = 0; j < SLV.s; j++) for (let k = 0; k < ww; k++) {
+        const u = Math.floor((k * SLV.s) / ww);
+        buf[(y + j) * W + xo + k] = back ? sleeveBack(u, j) : tex[j * SLV.s + u];
+      }
     }
   }
 
+  const BACK = { paper: packPost([236, 226, 200]), ink: packPost([150, 138, 116]), ring: packPost([196, 184, 158]) };
+  function sleeveBack(u, j) {   // the back of a sleeve: paper with a little track list
+    if (u === 0 || j === 0 || u === SLV.s - 1 || j === SLV.s - 1) return BACK.ring;
+    if (j % 2 === 0 && j > 1 && j < SLV.s - 2 && u > 1 && u < SLV.s - 2 - ((j * 3) % 4)) return BACK.ink;
+    return BACK.paper;
+  }
+
   function drawGrip() {
-    const c = hover.kind === 'grip' ? C.text : C.dim;
-    px(145, 72, c); px(143, 74, c); px(145, 74, c);
+    const c = hover.kind === 'grip' ? C.text : MINI ? C.ctlOff : C.dim, r = frameW() - 3;
+    px(r, 72, c); px(r - 2, 74, c); px(r, 74, c);
   }
 
   function render(now) {
@@ -703,8 +844,12 @@
     drawPlatter();
     if (D.present) drawRecord();
     drawArm();
+    drawControls();
     fillRect(4, FH - 5, 2, 2, S.state === 'playing' && S.running ? C.accent : C.bgLo);  // power LED
-    drawPanel(now);
+    if (!MINI) drawPanel(now);
+    if (D.flip.id && D.flip.dir === 1 && now - D.flip.at > 7000) unflip();
+    if (D.flip.id && D.flip.dir === -1 && now - D.flip.at > FLIP_MS) D.flip.id = null;
+    if (D.flip.id && !D.recents.some((r) => r.id === D.flip.id)) D.flip.id = null;
     drawGrip();
     g.putImageData(frame, 0, 0);
   }
@@ -713,19 +858,22 @@
   // Main loop
   // ---------------------------------------------------------------------------
   let lastT = performance.now(), prevLift = D.lift;
-  let frames = 0, lastRaf = 0, maxGap = 0;
+  let frames = 0, lastRaf = 0, maxGap = 0, slow = [], lastMsg = 0, stepMs = 0;
   const reported = new Set();
   function loop(now) {
     requestAnimationFrame(loop);   // asked for first, so one bad frame can never stop the animation
     frames++;
     if (lastRaf && frames > 30) maxGap = Math.max(maxGap, now - lastRaf);   // longest pause between frames
+    if (lastRaf && frames > 30 && now - lastRaf > 50) slow.push([Math.round(now), Math.round(now - lastRaf), Math.round(lastMsg), Math.round(stepMs)].join('/'));
     lastRaf = now;
     // Full speed while anything moves; about 12 fps when the record is still, to save battery.
-    const still = S.state !== 'playing' && !busy() && Math.abs(D.omega) < 0.01 && D.palT >= 1 && !seek.active && !recDrag.active && D.ox === 0;
+    const still = S.state !== 'playing' && !busy() && Math.abs(D.omega) < 0.01 && D.palT >= 1 && !seek.active && !recDrag.active && D.ox === 0
+      && !knob.active && now - D.flip.at > FLIP_MS + 40 && now - D.likePop > 300;
     if (still && now - lastT < 80) return;
     const dt = Math.min(0.05, Math.max(0, (now - lastT) / 1000));
     lastT = now;
-    try { step(dt, now); }
+    const t0 = performance.now();
+    try { step(dt, now); stepMs = performance.now() - t0; }
     catch (err) {
       const text = String((err && err.stack) || err);
       if (!reported.has(text)) { reported.add(text); send({ cmd: 'log', text: 'Frame error: ' + text }); }
@@ -755,7 +903,8 @@
   // Lets tests (and the app's snapshot debug aid) run frames without the display.
   window.VinylDebug = {
     advance(sec) { for (let k = 0; k < Math.round(sec * 60); k++) step(1 / 60, performance.now()); },
-    info() { return JSON.stringify({ frames, maxGap: Math.round(maxGap), vis: document.visibilityState, w: innerWidth, h: innerHeight, heard: S.heard, present: D.present }); },
+    resetGap() { maxGap = 0; slow = []; },   // to measure steady playback after start-up work is done
+    info() { return JSON.stringify({ now: Math.round(performance.now()), slow: slow.slice(-8), frames, maxGap: Math.round(maxGap), vis: document.visibilityState, w: innerWidth, h: innerHeight, heard: S.heard, present: D.present }); },
     S, D, busy,
   };
 
@@ -766,14 +915,22 @@
     const r = cv.getBoundingClientRect();
     return [((e.clientX - r.left) * W) / r.width, ((e.clientY - r.top) * H) / r.height];
   }
+  const inRect = (x, y, rx, ry, w, h) => x >= rx && x < rx + w && y >= ry && y < ry + h;
   function hitTest(x, y) {
-    if (x >= 137 && x < 147 && y >= 0 && y < 10) return { kind: 'close' };
-    if (x >= 138 && x < FW && y >= 72 && y < FH) return { kind: 'grip' };
-    if (y >= SLV.y - 3 && y < SLV.y + SLV.s + 1 && x >= SLV.x - 1) {
-      const i = Math.floor((x - SLV.x + 1) / SLV.step);
-      if (i >= 0 && i < SLV.n && D.recents[i]) return { kind: 'sleeve', i };
+    const fw = frameW();
+    if (x >= fw - 10 && x < fw && y >= 72 && y < FH) return { kind: 'grip' };
+    if (inRect(x, y, SHUF.x - 1, SHUF.y - 1, 9, 7)) return { kind: 'shuffle' };
+    if (inRect(x, y, RPT.x - 1, RPT.y - 1, 9, 7)) return { kind: 'repeat' };
+    if (Math.hypot(x - KNOB.x - 0.5, y - KNOB.y - 0.5) < 6) return { kind: 'knob' };
+    if (!MINI) {
+      if (x >= 137 && x < 147 && y >= 0 && y < 10) return { kind: 'close' };
+      if (likeable() && inRect(x, y, HEART.x - 1, HEART.y - 1, 9, 8)) return { kind: 'heart' };
+      if (y >= SLV.y - 3 && y < SLV.y + SLV.s + 1 && x >= SLV.x - 1) {
+        const i = Math.floor((x - SLV.x + 1) / SLV.step);
+        if (i >= 0 && i < SLV.n && D.recents[i]) return { kind: 'sleeve', i };
+      }
+      if (x >= BAR.x - 1 && x <= BAR.x + BAR.w && y >= BAR.y - 3 && y <= BAR.y + BAR.h + 3) return { kind: 'bar' };
     }
-    if (x >= BAR.x - 1 && x <= BAR.x + BAR.w && y >= BAR.y - 3 && y <= BAR.y + BAR.h + 3) return { kind: 'bar' };
     const [nx, ny] = needleAt(D.arm);
     if (D.present && Math.hypot(x - nx, y - (ny - D.lift)) < 6) return { kind: 'arm' };
     if (x < PLINTH_X1 && Math.hypot(x - CX, y - CY) < R_PLAT) return { kind: 'record' };
@@ -786,13 +943,16 @@
     const [x, y] = artPoint(e), h = hitTest(x, y);
     down = h;
     cv.setPointerCapture(e.pointerId);
-    if (h.kind === 'arm' && S.track && !busy()) { seek.active = true; seek.angle = D.arm; }
+    if (h.kind !== 'sleeve') unflip();
+    if (h.kind === 'knob' && S.running && S.authorized) Object.assign(knob, { active: true, y0: y, v0: S.volume });
+    else if (h.kind === 'arm' && S.track && !busy()) { seek.active = true; seek.angle = D.arm; }
     else if (h.kind === 'record') {
       Object.assign(recDrag, { active: true, x0: x, y0: y, px: x, py: y, moved: false, turn: 0, dist: 0, speed: 0 });
     }
   });
   cv.addEventListener('pointermove', (e) => {
     const [x, y] = artPoint(e);
+    if (knob.active) { setVolume(knob.v0 + (knob.y0 - y) * 2.5, false); return; }   // drag up = louder
     if (seek.active) { seek.angle = clamp(Math.atan2(y - PIV.y, x - PIV.x), A_START, A_END); return; }
     if (recDrag.active) {
       const dx = x - recDrag.x0;
@@ -808,13 +968,16 @@
       return;
     }
     const h = hitTest(x, y);
-    hover.kind = h.kind === 'sleeve' || h.kind === 'close' || h.kind === 'grip' ? h.kind : null;
+    hover.kind = ['sleeve', 'close', 'grip', 'shuffle', 'repeat', 'knob', 'heart'].includes(h.kind) ? h.kind : null;
     hover.i = h.i ?? -1;
-    cv.style.cursor = h.kind === 'grip' ? 'nwse-resize' : h.kind ? 'pointer' : 'default';
+    cv.style.cursor = h.kind === 'grip' ? 'nwse-resize' : h.kind === 'knob' ? 'ns-resize' : h.kind ? 'pointer' : 'default';
   });
   function pointerEnd(e) {
     const [x, y] = artPoint(e);
-    if (seek.active) {
+    if (knob.active) {
+      knob.active = false;
+      setVolume(S.volume, true);
+    } else if (seek.active) {
       seek.active = false;
       if (S.track) {
         const pos = progressForAngle(seek.angle) * S.track.duration / 1000;
@@ -830,8 +993,15 @@
       else if (dx > 10) fling('prev', true);
     } else if (down) {
       const h = hitTest(x, y);
-      if (h.kind === 'close' && down.kind === 'close') send({ cmd: 'quit' });
-      if (h.kind === 'sleeve' && down.kind === 'sleeve' && h.i === down.i) send({ cmd: 'play', id: D.recents[h.i].id });
+      const same = h.kind === down.kind;
+      if (same && h.kind === 'close') send({ cmd: 'close' });
+      if (same && (h.kind === 'shuffle' || h.kind === 'repeat')) toggleSwitch(h.kind);
+      if (same && h.kind === 'heart') toggleLike();
+      if (same && h.kind === 'sleeve' && h.i === down.i) {   // first click turns it over, second plays it
+        const r = D.recents[h.i];
+        if (flipShown(r.id)) { send({ cmd: 'play', id: r.id }); unflip(); }
+        else D.flip = { id: r.id, at: performance.now(), dir: 1 };
+      }
       if (h.kind === 'bar' && down.kind === 'bar' && S.track && S.running) {
         const pos = clamp((x - BAR.x) / BAR.w, 0, 1) * S.track.duration / 1000;
         S.pos = pos; S.posAt = performance.now(); S.holdUntil = S.posAt + 600;
@@ -841,12 +1011,18 @@
     down = null;
   }
   cv.addEventListener('pointerup', pointerEnd);
-  cv.addEventListener('pointercancel', () => { seek.active = false; recDrag.active = false; Sound.scratch(0); down = null; });
+  cv.addEventListener('pointercancel', () => { seek.active = false; recDrag.active = false; knob.active = false; Sound.scratch(0); down = null; });
   cv.addEventListener('pointerleave', () => { if (!down) { hover.kind = null; cv.style.cursor = 'default'; } });
 
   let wheelAcc = 0, wheelAt = 0, wheelLock = 0;
   cv.addEventListener('wheel', (e) => {
     e.preventDefault();
+    const [wx, wy] = artPoint(e);
+    if (hitTest(wx, wy).kind === 'knob') {   // scroll on the knob turns it
+      if (S.running && S.authorized && Math.abs(e.deltaY) >= Math.abs(e.deltaX)) setVolume(S.volume - e.deltaY * 0.4, false);
+      clearTimeout(knob.wheelEnd); knob.wheelEnd = setTimeout(() => setVolume(S.volume, true), 150);
+      return;
+    }
     const now = performance.now();
     if (now - wheelAt > 250) wheelAcc = 0;
     wheelAt = now;
@@ -864,6 +1040,13 @@
     else if (e.key === 'ArrowRight') fling('next');
     else if (e.key === 'ArrowLeft') fling('prev');
     else if (e.key === 'm' || e.key === 'M') send({ cmd: 'cycleCrackle' });
+    else if (e.key === 'ArrowUp' && S.running) { e.preventDefault(); setVolume(S.volume + 5, true); }
+    else if (e.key === 'ArrowDown' && S.running) { e.preventDefault(); setVolume(S.volume - 5, true); }
+    else if (e.key === 's' || e.key === 'S') toggleSwitch('shuffle');
+    else if (e.key === 'r' || e.key === 'R') toggleSwitch('repeat');
+    else if (e.key === 'l' || e.key === 'L') toggleLike();
+    else if (e.key === 'i' || e.key === 'I') send({ cmd: 'toggleMini' });
+    else if (e.key === 't' || e.key === 'T') send({ cmd: 'cycleStyle' });
   });
 
   // ---------------------------------------------------------------------------
@@ -879,6 +1062,7 @@
 
   window.Vinyl = {
     receive(m) {
+      lastMsg = performance.now();
       if (!m) return;
       if (m.type === 'state') {
         const now = performance.now(), est = curPos(), t = m.track || null;
@@ -888,6 +1072,11 @@
           S.state = m.state || 'stopped';
           if (!same || S.state !== 'playing' || Math.abs(est - (m.position || 0)) > 0.75) { S.pos = m.position || 0; S.posAt = now; }
         }
+        if (typeof m.volume === 'number' && now >= S.hold.volume && !knob.active) S.volume = m.volume;
+        if (typeof m.shuffle === 'boolean' && now >= S.hold.shuffle) S.shuffle = m.shuffle;
+        if (typeof m.repeat === 'boolean' && now >= S.hold.repeat) S.repeat = m.repeat;
+        S.likeOn = !!m.likeConnected;
+        if (!same || now >= S.hold.liked) S.liked = typeof m.liked === 'boolean' ? m.liked : null;
         S.track = t;
         S.recents = Array.isArray(m.recents) ? m.recents : [];
       } else if (m.type === 'art' && m.url && m.data) {
@@ -895,8 +1084,11 @@
       } else if (m.type === 'ping') {
         D.pingAt = performance.now();
       } else if (m.type === 'settings') {
-        if (m.scale) setScale(m.scale);
         if (m.crackle) Sound.setLevel(m.crackle);
+        if (typeof m.mini === 'boolean') { MINI = m.mini; document.body.classList.toggle('mini', MINI); }
+        if (m.style) STYLE = m.style;
+        if (typeof m.menuBar === 'boolean') MENUBAR = m.menuBar;
+        setScale(m.scale || curScale);
       }
     },
   };
@@ -916,8 +1108,10 @@
     let running = q.get('mode') !== 'closed', authorized = q.get('mode') !== 'denied';
     const levels = ['off', 'soft', 'loud'];
     let demoScale = Number(q.get('scale')) || 4;
-    let level = 'soft';
-    const obj = (t) => ({ id: t.id, name: t.name, artist: t.artist, album: '', artUrl: 'demo:' + t.id, duration: t.duration });
+    let level = 'soft', volume = 64, shuffle = false, repeat = true;
+    let mini = q.get('mini') === '1', style = q.get('style') || 'album';
+    const liked = new Set(['spotify:track:demo2']), styles = ['album', 'wood', 'chrome', 'black'];
+    const obj = (t) => ({ id: t.id, name: t.name, artist: t.artist, album: t.name + ' (Demo LP)', artUrl: 'demo:' + t.id, duration: t.duration });
     function art(t, k) {
       const c = document.createElement('canvas'); c.width = c.height = 64;
       const x = c.getContext('2d');
@@ -937,6 +1131,7 @@
       Vinyl.receive({
         type: 'state', running, authorized, state: running && authorized ? state : 'stopped',
         track: running && authorized ? obj(tracks[i]) : null, position: pos, recents: recents.map(obj),
+        volume, shuffle, repeat, liked: liked.has(tracks[i].id), likeConnected: true,
       });
     }
     function tick() {
@@ -958,6 +1153,12 @@
         case 'bigger': demoScale = Math.min(8, demoScale + 1); setScale(demoScale); break;
         case 'smaller': demoScale = Math.max(2, demoScale - 1); setScale(demoScale); break;
         case 'cycleCrackle': level = levels[(levels.indexOf(level) + 1) % 3]; Vinyl.receive({ type: 'settings', crackle: level }); break;
+        case 'volume': volume = o.value; break;
+        case 'shuffle': shuffle = o.on; break;
+        case 'repeat': repeat = o.on; break;
+        case 'like': if (o.on) liked.add(o.id); else liked.delete(o.id); break;
+        case 'toggleMini': mini = !mini; Vinyl.receive({ type: 'settings', mini }); break;
+        case 'cycleStyle': style = styles[(styles.indexOf(style) + 1) % styles.length]; Vinyl.receive({ type: 'settings', style }); break;
         default: break;
       }
       last = performance.now();
@@ -966,10 +1167,10 @@
     function start() {
       document.body.classList.add('demo');
       const p = document.createElement('p');
-      p.textContent = 'Demo mode. Click the record to pause, drag it sideways to skip, drag the arm to seek, press M for crackle level.';
+      p.textContent = 'Demo mode. Click the record to pause, drag it sideways to skip, drag the arm to seek. Keys: M sounds, I mini mode, T style, S shuffle, R repeat, L like, Up/Down volume.';
       document.body.appendChild(p);
       tracks.forEach((t, k) => Vinyl.receive({ type: 'art', url: 'demo:' + t.id, data: art(t, k) }));
-      Vinyl.receive({ type: 'settings', scale: demoScale, crackle: level });
+      Vinyl.receive({ type: 'settings', scale: demoScale, crackle: level, mini, style });
       setTimeout(tick, 500);
       setInterval(tick, 1000);
     }
