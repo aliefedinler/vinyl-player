@@ -1,0 +1,988 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Vinyl</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Pixelify+Sans&display=block">
+<style>
+  html, body { margin: 0; padding: 0; background: transparent; overflow: hidden; }
+  body { -webkit-user-select: none; user-select: none; cursor: default; }
+  canvas { display: block; image-rendering: pixelated; touch-action: none; }
+  body.app canvas { width: 100vw !important; height: 100vh !important; }
+  body.demo { background: #3a3a44; padding: 40px; }
+  body.demo p { font: 13px/1.5 -apple-system, sans-serif; color: #bbb; margin: 16px 0 0; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+'use strict';
+(() => {
+  // ---------------------------------------------------------------------------
+  // Layout. Every number here is in "art pixels"; the canvas is scaled up with
+  // nearest-neighbour so each art pixel becomes a chunky square on screen.
+  // ---------------------------------------------------------------------------
+  const FW = 148, FH = 78;                  // the player frame
+  const W = FW + 2, H = FH + 2;             // canvas, incl. a 2px hard drop shadow
+  const CX = 38, CY = 39;                   // record centre (on a pixel corner)
+  const R_PLAT = 34, R_REC = 31, R_LAB = 10, LS = R_LAB * 2;
+  const PIV = { x: 73, y: 11 }, ARM = 41;   // tonearm pivot and length
+  const PLINTH_X1 = 78;                     // plinth is x 1..77
+  const PX = 82, PX1 = FW - 3;              // right panel text area
+  const BAR = { x: 82, y: 37, w: 63, h: 3 };
+  const SLV = { x: 82, y: 60, s: 11, step: 13, n: 5 };
+  const CLOSE = { x: 140, y: 3 };
+  const FONT = '10px "Pixelify Sans"';
+  const OMEGA = Math.PI * 2 * (100 / 3) / 60; // 33 1/3 rpm
+  const REST = Math.PI / 2;                   // arm pointing straight down
+  const SHEEN = -Math.PI / 4;                 // where the light hits the record
+  const TAU = Math.PI * 2;
+
+  // Regions where a mouse-down is a control, not a window drag (sent to the app).
+  const CONTROL_REGIONS = [[1, 1, PLINTH_X1, FH - 2], [81, 33, 66, 12], [80, 57, 67, 17], [136, 0, 12, 11]];
+
+  // ---------------------------------------------------------------------------
+  // Helpers
+  // ---------------------------------------------------------------------------
+  const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
+  const lerp = (a, b, t) => a + (b - a) * t;
+  const mix = (a, b, t) => [lerp(a[0], b[0], t), lerp(a[1], b[1], t), lerp(a[2], b[2], t)];
+  const pack = (r, g, b, a = 255) => ((a << 24) | (b << 16) | (g << 8) | r) >>> 0;
+  const packC = (c) => pack(c[0] | 0, c[1] | 0, c[2] | 0);
+  const post = (v) => Math.round(Math.round((v / 255) * 5) / 5 * 255); // 6 levels: 216-colour palette
+  const packPost = (c) => pack(post(c[0]), post(c[1]), post(c[2]));
+  const lum = (c) => 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+  const easeIn = (t) => t * t * t;
+  const easeOut = (t) => 1 - Math.pow(1 - t, 3);
+  const easeInOut = (t) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
+  const easeOutBounce = (t) => {
+    const n = 7.5625, d = 2.75;
+    if (t < 1 / d) return n * t * t;
+    if (t < 2 / d) return n * (t -= 1.5 / d) * t + 0.75;
+    if (t < 2.5 / d) return n * (t -= 2.25 / d) * t + 0.9375;
+    return n * (t -= 2.625 / d) * t + 0.984375;
+  };
+  const approach = (v, target, step) => (v < target ? Math.min(target, v + step) : Math.max(target, v - step));
+  const BAYER = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5].map((v) => (v + 0.5) / 16);
+  const bayer = (x, y) => BAYER[((y & 3) << 2) | (x & 3)];
+  const fmt = (s) => { s = Math.max(0, Math.floor(s)); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); };
+  const hash = (str) => { let h = 2166136261; for (let i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = Math.imul(h, 16777619); } return h >>> 0; };
+
+  // ---------------------------------------------------------------------------
+  // Canvas + software pixel buffer
+  // ---------------------------------------------------------------------------
+  const cv = document.getElementById('c');
+  cv.width = W; cv.height = H;
+  const g = cv.getContext('2d');
+  const frame = g.createImageData(W, H);
+  const buf = new Uint32Array(frame.data.buffer);
+  const IN_APP = !!(window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.vinyl);
+  if (IN_APP) document.body.classList.add('app');   // the app sizes the window; the canvas fills it
+  function setScale(s) { if (IN_APP) return; cv.style.width = W * s + 'px'; cv.style.height = H * s + 'px'; }
+  setScale(2);
+
+  function px(x, y, c) { x |= 0; y |= 0; if (x < 0 || y < 0 || x >= W || y >= H) return; buf[y * W + x] = c; }
+  function pxClip(x, y, c, x0, y0, x1, y1) { x |= 0; y |= 0; if (x < x0 || y < y0 || x >= x1 || y >= y1) return; buf[y * W + x] = c; }
+  function fillRect(x, y, w, h, c) { for (let j = y; j < y + h; j++) for (let i = x; i < x + w; i++) px(i, j, c); }
+  function line(x0, y0, x1, y1, c, th = 1) {
+    x0 = Math.round(x0); y0 = Math.round(y0); x1 = Math.round(x1); y1 = Math.round(y1);
+    const dx = Math.abs(x1 - x0), dy = -Math.abs(y1 - y0), sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1;
+    let err = dx + dy;
+    for (;;) {
+      if (th === 1) px(x0, y0, c); else fillRect(x0, y0, th, th, c);
+      if (x0 === x1 && y0 === y1) break;
+      const e2 = 2 * err;
+      if (e2 >= dy) { err += dy; x0 += sx; }
+      if (e2 <= dx) { err += dx; y0 += sy; }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Tiny 3x5 font for labels and times
+  // ---------------------------------------------------------------------------
+  const TINY = {
+    '0': '111101101101111', '1': '010110010010111', '2': '111001111100111', '3': '111001111001111',
+    '4': '101101111001001', '5': '111100111001111', '6': '111100111101111', '7': '111001001001001',
+    '8': '111101111101111', '9': '111101111001111', 'A': '010101111101101', 'B': '110101110101110',
+    'C': '011100100100011', 'D': '110101101101110', 'E': '111100110100111', 'F': '111100110100100',
+    'G': '011100101101011', 'H': '101101111101101', 'I': '111010010010111', 'J': '001001001101010',
+    'K': '101101110101101', 'L': '100100100100111', 'M': '101111111101101', 'N': '110101101101101',
+    'O': '010101101101010', 'P': '110101110100100', 'Q': '010101101110011', 'R': '110101110101101',
+    'S': '011100010001110', 'T': '111010010010010', 'U': '101101101101111', 'V': '101101101101010',
+    'W': '101101111111101', 'X': '101101010101101', 'Y': '101101010010010', 'Z': '111001010100111',
+    ':': '000010000010000', '.': '000000000000010', '-': '000000111000000', '/': '001001010100100',
+    '>': '100010001010100', '<': '001010100010001', '?': '111001011000010', '!': '010010010000010',
+    '+': '000010111010000', "'": '010010000000000', '&': '010101010101011', ' ': '000000000000000',
+  };
+  const tinyNorm = (s) => s.replace(/ı/g, 'i').normalize('NFD').replace(/[̀-ͯ]/g, '').toUpperCase();
+  const tinyWidth = (s) => (s.length ? s.length * 4 - 1 : 0);
+  function tiny(s, x, y, c, clipX1 = W) {
+    s = tinyNorm(s);
+    for (let k = 0; k < s.length; k++) {
+      const gph = TINY[s[k]] || TINY['?'];
+      for (let r = 0; r < 5; r++) for (let q = 0; q < 3; q++) {
+        if (gph.charCodeAt(r * 3 + q) === 49 && x + k * 4 + q < clipX1) px(x + k * 4 + q, y + r, c);
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Pixel text from a real pixel font, thresholded to hard 1-bit pixels
+  // ---------------------------------------------------------------------------
+  let fontReady = false, capTop = 2;
+  const textCache = new Map();
+  const tcv = document.createElement('canvas');
+  const tg = tcv.getContext('2d', { willReadFrequently: true });
+  function textMask(str) {
+    let m = textCache.get(str);
+    if (m) return m;
+    tg.font = FONT;
+    const w = Math.max(1, Math.ceil(tg.measureText(str).width) + 6), h = 14;
+    tcv.width = w; tcv.height = h;
+    tg.font = FONT; tg.textBaseline = 'top'; tg.fillStyle = '#fff';
+    tg.clearRect(0, 0, w, h); tg.fillText(str, 3, 0);
+    const d = tg.getImageData(0, 0, w, h).data;
+    const bits = new Uint8Array(w * h);
+    let left = w, right = 0;
+    for (let i = 0; i < w * h; i++) if (d[i * 4 + 3] > 120) { bits[i] = 1; left = Math.min(left, i % w); right = Math.max(right, i % w); }
+    if (left > right) left = right = 0;
+    m = { left, w: right - left + 1, stride: w, h, bits };
+    textCache.set(str, m);
+    if (textCache.size > 80) textCache.delete(textCache.keys().next().value);
+    return m;
+  }
+  document.fonts.load(FONT).then(() => {
+    fontReady = document.fonts.check(FONT);
+    textCache.clear();
+    if (fontReady) { // find where capitals start so text sits on our grid
+      const m = textMask('H');
+      for (let y = 0; y < m.h; y++) { let hit = false; for (let x = 0; x < m.stride; x++) if (m.bits[y * m.stride + x]) hit = true; if (hit) { capTop = y; break; } }
+      textCache.clear();
+    }
+  }).catch(() => { fontReady = false; });
+
+  const marq = {};
+  function textLine(key, str, x, y, w, color, shadow) {
+    if (!marq[key] || marq[key].str !== str) marq[key] = { str, t0: performance.now() };
+    if (!fontReady) { // fallback: tiny font, scrolled the same way
+      const tw = tinyWidth(tinyNorm(str));
+      const off = scrollOffset(key, tw, w);
+      tiny(str, x - off, y + 2, color, x + w);
+      return;
+    }
+    const m = textMask(str);
+    const off = scrollOffset(key, m.w, w);
+    const total = m.w + 18;
+    for (const base of off ? [x - off, x - off + total] : [x]) {
+      for (let j = 0; j < m.h; j++) for (let i = 0; i < m.w; i++) {
+        if (!m.bits[j * m.stride + i + m.left]) continue;
+        const X = base + i, Y = y + j - capTop;
+        if (shadow) pxClip(X + 1, Y + 1, shadow, x, 0, x + w, H);
+        pxClip(X, Y, color, x, 0, x + w, H);
+      }
+    }
+  }
+  function scrollOffset(key, tw, w) {
+    if (tw <= w) return 0;
+    const total = tw + 18, speed = 14, hold = 1.8;
+    const cyc = hold + total / speed;
+    const tt = ((performance.now() - marq[key].t0) / 1000) % cyc;
+    return tt < hold ? 0 : Math.floor((tt - hold) * speed);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Album art -> pixel label, sleeve and palette
+  // ---------------------------------------------------------------------------
+  const ART = new Map();
+  const acv = document.createElement('canvas');
+  const ag = acv.getContext('2d', { willReadFrequently: true });
+  function sampleTex(im, n) {
+    acv.width = n; acv.height = n;
+    ag.imageSmoothingEnabled = true; ag.imageSmoothingQuality = 'high';
+    ag.clearRect(0, 0, n, n); ag.drawImage(im, 0, 0, n, n);
+    const d = ag.getImageData(0, 0, n, n).data, out = new Uint32Array(n * n);
+    for (let i = 0; i < n * n; i++) out[i] = pack(post(d[i * 4]), post(d[i * 4 + 1]), post(d[i * 4 + 2]));
+    return out;
+  }
+  function paletteFrom(im) {
+    acv.width = 16; acv.height = 16;
+    ag.imageSmoothingEnabled = true; ag.drawImage(im, 0, 0, 16, 16);
+    const d = ag.getImageData(0, 0, 16, 16).data;
+    let ar = 0, agg = 0, ab = 0, best = [255, 170, 60], bestScore = -9;
+    for (let i = 0; i < 256; i++) {
+      const r = d[i * 4], gg = d[i * 4 + 1], b = d[i * 4 + 2];
+      ar += r; agg += gg; ab += b;
+      const mx = Math.max(r, gg, b), mn = Math.min(r, gg, b);
+      const sat = mx ? (mx - mn) / mx : 0, val = mx / 255;
+      const score = sat * 0.75 + val * 0.25 + (val > 0.35 ? 0.2 : -0.5);
+      if (score > bestScore) { bestScore = score; best = [r, gg, b]; }
+    }
+    return makePalette([ar / 256, agg / 256, ab / 256], best);
+  }
+  function makePalette(avg, vivid) {
+    const bg = mix(avg, [12, 9, 18], 0.72);
+    let accent = vivid.slice();
+    for (let i = 0; i < 10 && lum(accent) < 150; i++) accent = mix(accent, [255, 255, 255], 0.14);
+    return {
+      bg, panel: mix(bg, [0, 0, 0], 0.3), accent,
+      text: [246, 236, 212], dim: mix(mix(bg, [255, 255, 255], 0.42), accent, 0.18),
+    };
+  }
+  const DEFAULT_PAL = makePalette([90, 62, 112], [255, 170, 60]);
+  const lerpPal = (a, b, t) => ({ bg: mix(a.bg, b.bg, t), panel: mix(a.panel, b.panel, t), accent: mix(a.accent, b.accent, t), text: mix(a.text, b.text, t), dim: mix(a.dim, b.dim, t) });
+
+  function defaultLabel(seed) {
+    const hue = (seed % 360) / 360;
+    const base = hsv(hue, 0.65, 0.85), dark = hsv(hue, 0.7, 0.35), cream = [246, 236, 212];
+    const out = new Uint32Array(LS * LS);
+    for (let y = 0; y < LS; y++) for (let x = 0; x < LS; x++) {
+      const dx = x + 0.5 - R_LAB, dy = y + 0.5 - R_LAB, d = Math.hypot(dx, dy);
+      let c = base;
+      if (d > 7 && d < 8) c = dark;
+      if ((y === 5 || y === 14) && Math.abs(dx) < 4) c = cream;
+      if (y === 4 && Math.abs(dx) < 2) c = cream;
+      out[y * LS + x] = packPost(c);
+    }
+    return out;
+  }
+  const sleeveCache = new Map();
+  function defaultSleeve(id) {
+    let s = sleeveCache.get(id);
+    if (s) return s;
+    const h = hash(id), n = SLV.s, a = hsv((h % 360) / 360, 0.6, 0.8), b = hsv(((h >> 9) % 360) / 360, 0.5, 0.35);
+    s = new Uint32Array(n * n);
+    for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) s[y * n + x] = packPost(((x + y + (h & 3)) >> 1) & 1 ? a : b);
+    sleeveCache.set(id, s);
+    return s;
+  }
+  function hsv(h, s, v) {
+    h = ((h % 1) + 1) % 1;   // hashes can be negative; wrap the hue into 0..1
+    const i = Math.floor(h * 6), f = h * 6 - i, p = v * (1 - s), q = v * (1 - f * s), t = v * (1 - (1 - f) * s);
+    const [r, gg, b] = [[v, t, p], [q, v, p], [p, v, t], [p, q, v], [t, p, v], [v, p, q]][i % 6];
+    return [r * 255, gg * 255, b * 255];
+  }
+  function loadArt(url, data) {
+    const im = new Image();
+    im.onload = () => {
+      const entry = { label: sampleTex(im, LS), sleeve: sampleTex(im, SLV.s), pal: paletteFrom(im) };
+      ART.set(url, entry);
+      if (D.track && D.track.artUrl === url) { D.label = entry.label; setPalette(entry.pal); }
+    };
+    im.src = data;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Sound: vinyl crackle, needle drop, record swap (all synthesised)
+  // ---------------------------------------------------------------------------
+  const Sound = (() => {
+    const LV = { off: 0, soft: 0.45, loud: 1.0 };
+    let ac = null, master = null, crackGain = null, level = 'soft', on = false, scr = null;
+    function ensure() {
+      if (ac) { if (ac.state === 'suspended') ac.resume().catch(() => {}); return true; }
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return false;
+      ac = new AC();
+      master = ac.createGain(); master.gain.value = LV[level]; master.connect(ac.destination);
+      crackGain = ac.createGain(); crackGain.gain.value = 0; crackGain.connect(master);
+      const src = ac.createBufferSource(); src.buffer = crackleBuffer(); src.loop = true;
+      src.connect(crackGain); src.start();
+      return true;
+    }
+    function crackleBuffer() {
+      const sr = ac.sampleRate, n = Math.floor(sr * 7), b = ac.createBuffer(2, n, sr);
+      for (let ch = 0; ch < 2; ch++) {
+        const d = b.getChannelData(ch);
+        let lp = 0;
+        for (let i = 0; i < n; i++) { const w = Math.random() * 2 - 1; lp += (w - lp) * 0.02; d[i] = lp * 0.05 + w * 0.0025; }
+        for (let k = 0; k < 7 * 10; k++) {
+          const at = Math.floor(Math.random() * n), big = Math.random() < 0.07;
+          const amp = (big ? 0.3 : 0.03 + Math.pow(Math.random(), 3) * 0.16) * (Math.random() < 0.5 ? -1 : 1);
+          const len = big ? 380 : 24 + Math.random() * 110, tau = len / 4;
+          for (let j = 0; j < len && at + j < n; j++) d[at + j] += amp * Math.exp(-j / tau) * (j & 1 ? -0.6 : 1);
+        }
+      }
+      return b;
+    }
+    // A looping "groove" (a gliding buzzy tone plus noise) whose speed, brightness and volume
+    // follow the hand. Speeding up and slowing down through zero gives the scratch sound.
+    function scratchVoice() {
+      if (scr) return scr;
+      const sr = ac.sampleRate, n = Math.floor(sr * 2), b = ac.createBuffer(1, n, sr), d = b.getChannelData(0);
+      let ph = 0, lp = 0;
+      for (let i = 0; i < n; i++) {
+        const t = i / sr;
+        ph += (140 * (1 + 0.25 * Math.sin(TAU * 1.3 * t))) / sr;
+        const w = Math.random() * 2 - 1; lp += (w - lp) * 0.3;
+        d[i] = (((ph % 1) * 2 - 1) * 0.6 + lp * 0.5) * (0.55 + 0.45 * Math.sin(TAU * 4.5 * t));
+      }
+      const src = ac.createBufferSource(); src.buffer = b; src.loop = true; src.playbackRate.value = 0.01;
+      const filt = ac.createBiquadFilter(); filt.type = 'bandpass'; filt.Q.value = 1.4; filt.frequency.value = 600;
+      const gain = ac.createGain(); gain.gain.value = 0;
+      src.connect(filt).connect(gain).connect(master); src.start();
+      return (scr = { src, filt, gain });
+    }
+    function noiseBurst(dur, f0, f1, peak) {
+      const t = ac.currentTime, n = Math.floor(ac.sampleRate * dur), b = ac.createBuffer(1, n, ac.sampleRate), d = b.getChannelData(0);
+      for (let i = 0; i < n; i++) d[i] = Math.random() * 2 - 1;
+      const s = ac.createBufferSource(); s.buffer = b;
+      const f = ac.createBiquadFilter(); f.type = 'bandpass'; f.Q.value = 1.2;
+      f.frequency.setValueAtTime(f0, t); f.frequency.exponentialRampToValueAtTime(f1, t + dur);
+      const gn = ac.createGain(); gn.gain.setValueAtTime(0.0001, t);
+      gn.gain.exponentialRampToValueAtTime(peak, t + dur * 0.3); gn.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      s.connect(f).connect(gn).connect(master); s.start(t);
+    }
+    return {
+      unlock() { ensure(); },
+      setLevel(l) { if (!(l in LV)) return; level = l; if (master) master.gain.setTargetAtTime(LV[l], ac.currentTime, 0.05); },
+      get level() { return level; },
+      setCrackle(x) {
+        if (x === on) return;
+        on = x;
+        if (!ac && !(x && ensure())) return;
+        crackGain.gain.setTargetAtTime(x ? 1 : 0, ac.currentTime, 0.12);
+      },
+      thunk() {
+        if (!LV[level] || !ensure()) return;
+        const t = ac.currentTime, o = ac.createOscillator(), gn = ac.createGain();
+        o.frequency.setValueAtTime(120, t); o.frequency.exponentialRampToValueAtTime(40, t + 0.12);
+        gn.gain.setValueAtTime(0.0001, t); gn.gain.exponentialRampToValueAtTime(0.45, t + 0.004);
+        gn.gain.exponentialRampToValueAtTime(0.0001, t + 0.18);
+        o.connect(gn).connect(master); o.start(t); o.stop(t + 0.2);
+        noiseBurst(0.05, 3000, 1200, 0.15);
+      },
+      whoosh(v = 1) { if (!LV[level] || !ensure()) return; noiseBurst(0.35, 300, 1800, 0.05 * v); },
+      // Hand on the record: speed is how fast the surface moves, in art pixels per second.
+      scratch(speed) {
+        if (!scr && (!speed || !LV[level] || !ensure())) return;
+        const v = scratchVoice(), t = ac.currentTime, a = Math.min(1, Math.abs(speed) / 90);
+        v.src.playbackRate.setTargetAtTime(Math.max(0.01, Math.min(3, Math.abs(speed) / 70)), t, 0.012);
+        v.filt.frequency.setTargetAtTime(350 + 2600 * a, t, 0.012);
+        v.gain.gain.setTargetAtTime(0.32 * a, t, 0.015);
+      },
+      // A quick back-and-forth "wika", for skips that do not come from dragging the record.
+      scratchShot() {
+        if (!LV[level] || !ensure()) return;
+        const v = scratchVoice(), t = ac.currentTime;
+        const r = v.src.playbackRate, f = v.filt.frequency, g = v.gain.gain;
+        for (const p of [r, f, g]) { p.cancelScheduledValues(t); p.setValueAtTime(p.value, t); }
+        r.linearRampToValueAtTime(2.4, t + 0.06); r.linearRampToValueAtTime(0.05, t + 0.12);
+        r.linearRampToValueAtTime(1.7, t + 0.17); r.linearRampToValueAtTime(0.05, t + 0.26);
+        f.linearRampToValueAtTime(2800, t + 0.06); f.linearRampToValueAtTime(500, t + 0.12);
+        f.linearRampToValueAtTime(2200, t + 0.17); f.linearRampToValueAtTime(400, t + 0.26);
+        g.linearRampToValueAtTime(0.34, t + 0.03); g.linearRampToValueAtTime(0.05, t + 0.12);
+        g.linearRampToValueAtTime(0.28, t + 0.15); g.linearRampToValueAtTime(0, t + 0.28);
+      },
+    };
+  })();
+
+  // ---------------------------------------------------------------------------
+  // Tonearm geometry
+  // ---------------------------------------------------------------------------
+  const needleAt = (a) => [PIV.x + Math.cos(a) * ARM, PIV.y + Math.sin(a) * ARM];
+  const rAt = (a) => { const [x, y] = needleAt(a); return Math.hypot(x - CX, y - CY); };
+  const A_CENTER = Math.atan2(CY - PIV.y, CX - PIV.x);
+  function angleForR(r) {
+    let lo = REST, hi = A_CENTER;
+    for (let i = 0; i < 30; i++) { const m = (lo + hi) / 2; if (rAt(m) > r) lo = m; else hi = m; }
+    return (lo + hi) / 2;
+  }
+  const A_START = angleForR(R_REC - 2), A_END = angleForR(R_LAB + 3);
+  const angleForProgress = (p) => A_START + (A_END - A_START) * clamp(p, 0, 1);
+  const progressForAngle = (a) => clamp((a - A_START) / (A_END - A_START), 0, 1);
+
+  // ---------------------------------------------------------------------------
+  // State: S = what Spotify says, D = what is drawn
+  // ---------------------------------------------------------------------------
+  // holdUntil: after a click here, Spotify's next report may still be the old one; trust the click until then.
+  const S = { running: false, authorized: true, state: 'stopped', track: null, pos: 0, posAt: 0, recents: [], heard: false, holdUntil: 0 };
+  const D = {
+    track: null, present: false, ox: 0, oy: 0, theta: 0, omega: 0, arm: REST, lift: 2,
+    label: defaultLabel(40), pal: DEFAULT_PAL, palFrom: DEFAULT_PAL, palTo: DEFAULT_PAL, palT: 1,
+    recents: [], popAt: -9999, awaiting: false, awaitDir: '', outAt: 0, pingAt: -9999, lastRemain: 0,
+  };
+  const seek = { active: false, angle: REST };
+  // px, py: last pointer point; turn: rotation the hand made since the last frame; dist: distance it moved.
+  const recDrag = { active: false, x0: 0, y0: 0, moved: false, px: 0, py: 0, turn: 0, dist: 0, speed: 0 };
+  const hover = { kind: null, i: -1 };
+
+  function curPos() {
+    if (!S.track) return 0;
+    const p = S.pos + (S.state === 'playing' ? (performance.now() - S.posAt) / 1000 : 0);
+    return clamp(p, 0, (S.track.duration || 0) / 1000);
+  }
+  const progress = () => (S.track && S.track.duration ? curPos() / (S.track.duration / 1000) : 0);
+  const isAd = (t) => !!t && /^spotify:ad:/.test(t.id || '');
+  function setPalette(p) { D.palFrom = D.pal; D.palTo = p; D.palT = 0; }
+  function placeTrack(t) {
+    D.track = t;
+    const a = t && ART.get(t.artUrl);
+    D.label = a ? a.label : defaultLabel(hash((t && t.id) || 'x'));
+    setPalette(a ? a.pal : DEFAULT_PAL);
+  }
+  function syncRecents() {
+    const first = D.recents[0] && D.recents[0].id;
+    const next = S.recents.filter((r) => !D.track || r.id !== D.track.id).slice(0, SLV.n);
+    if (next.length && next[0].id !== first && D.recents.length) D.popAt = performance.now();
+    D.recents = next;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Animation sequencer for record swaps
+  // ---------------------------------------------------------------------------
+  let seq = [], seqT = 0;
+  const busy = () => seq.length > 0;
+  function run(steps) { seq = steps; seqT = 0; if (seq[0] && seq[0].start) seq[0].start(); }
+  function tickSeq(dt) {
+    while (seq.length) {
+      const s = seq[0];
+      seqT += dt; dt = 0;
+      const t = s.dur > 0 ? Math.min(1, seqT / s.dur) : 1;
+      if (s.fn) s.fn(t);
+      if (t < 1) break;
+      if (s.end) s.end();
+      seq.shift(); seqT = 0;
+      if (seq[0] && seq[0].start) seq[0].start();
+    }
+  }
+  function tween(dur, get, set, to, ease = easeInOut) {
+    let from = 0;
+    return { dur, start() { from = get(); }, fn(t) { set(lerp(from, typeof to === 'function' ? to() : to, ease(t))); } };
+  }
+  const stepLift = (d = 0.16) => tween(d, () => D.lift, (v) => (D.lift = v), 2, easeOut);
+  const stepArmRest = (d = 0.42) => tween(d, () => D.arm, (v) => (D.arm = v), REST);
+  const stepOut = (d = 0.38, dir = -1) => ({
+    dur: d,
+    start() { this.x0 = D.ox; this.y0 = D.oy; Sound.whoosh(); },
+    fn(t) { const e = easeIn(t); D.ox = lerp(this.x0, dir * 95, e); D.oy = lerp(this.y0, -5, e); },
+    end() { D.present = false; D.ox = 0; D.oy = 0; },
+  });
+  const stepWait = (d) => ({ dur: d });
+  const stepIn = (d = 0.6) => ({
+    dur: d,
+    start() { placeTrack(S.track || D.track); D.present = true; D.ox = 0; D.oy = -85; syncRecents(); },
+    fn(t) { D.oy = -85 * (1 - easeOutBounce(t)); },
+  });
+  const stepArmIn = (d = 0.42) => tween(d, () => D.arm, (v) => (D.arm = v), () => angleForProgress(progress()));
+  const stepDrop = (d = 0.14) => tween(d, () => D.lift, (v) => (D.lift = v), () => (S.state === 'playing' ? 0 : 2), easeIn);
+
+  function wantTrack() { return S.running && S.authorized && S.state !== 'stopped' && S.track ? S.track : null; }
+  function idle(dt) {
+    const want = wantTrack(), now = performance.now();
+    if (!D.present) {
+      if (want) {
+        const restarted = D.awaitDir === 'prev' && curPos() < 2.5;
+        const waiting = D.awaiting && D.track && want.id === D.track.id && now - D.outAt < 1800 && !restarted;
+        if (!waiting) { D.awaiting = false; run([stepIn(), stepArmIn(), stepDrop()]); return; }
+      }
+    } else if (!want) { run([stepLift(), stepArmRest(), stepOut()]); return; }
+    else if (want.id !== D.track.id) {
+      if (D.lastRemain > 4) scratchSkip();   // skipped in Spotify or with media keys, not a song ending
+      run([stepLift(), stepArmRest(), stepOut(), stepWait(0.12), stepIn(), stepArmIn(), stepDrop()]);
+      return;
+    }
+    if (S.track && S.track.duration) D.lastRemain = S.track.duration / 1000 - curPos();
+    syncRecents();
+    const target = seek.active ? seek.angle : D.present ? angleForProgress(progress()) : REST;
+    D.arm += (target - D.arm) * Math.min(1, dt * 6);
+    const liftTarget = D.present && S.state === 'playing' && !seek.active ? 0 : 2;
+    D.lift = approach(D.lift, liftTarget, dt * 10);
+    if (!recDrag.active) { D.ox *= Math.pow(0.0005, dt); if (Math.abs(D.ox) < 0.4) D.ox = 0; }
+  }
+  function scratchSkip() { Sound.scratchShot(); if (D.present) D.omega = -OMEGA * 4; }
+  function fling(dir, byHand = false) {
+    send({ cmd: dir });
+    if (D.present && !busy() && wantTrack()) {
+      if (!byHand) scratchSkip();
+      D.awaiting = true; D.awaitDir = dir; D.outAt = performance.now();
+      run([stepLift(0.1), stepArmRest(0.25), stepOut(0.3, dir === 'next' ? -1 : 1)]);
+    }
+  }
+  function togglePlay() {
+    if (!S.running) { send({ cmd: 'openSpotify' }); return; }
+    if (!S.authorized) { send({ cmd: 'openSettings' }); return; }
+    if (!S.track) return;
+    S.pos = curPos(); S.posAt = performance.now(); S.holdUntil = S.posAt + 600;
+    S.state = S.state === 'playing' ? 'paused' : 'playing';
+    send({ cmd: 'playpause' });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Drawing
+  // ---------------------------------------------------------------------------
+  let C = {};
+  function colors() {
+    const P = D.pal, white = [255, 255, 255], black = [0, 0, 0];
+    C = {
+      bg: packC(P.bg), bgHi: packC(mix(P.bg, white, 0.07)), bgLo: packC(mix(P.bg, black, 0.45)),
+      bevel: packC(mix(P.bg, white, 0.16)), panel: packC(P.panel), panelHi: packC(mix(P.panel, white, 0.1)),
+      panelLo: packC(mix(P.panel, black, 0.45)), line: packC(mix(P.bg, black, 0.72)),
+      text: packC(P.text), dim: packC(P.dim), accent: packC(P.accent), accentLo: packC(mix(P.accent, P.panel, 0.6)),
+      border: pack(7, 6, 10), shadow: pack(0, 0, 0, 85),
+      groove: [[11, 11, 14], [19, 19, 24], [31, 31, 38], [46, 46, 56], mix([70, 70, 84], P.accent, 0.2), mix([112, 112, 128], P.accent, 0.3)].map(packC),
+      matA: pack(26, 26, 30), matB: pack(33, 33, 38), rimA: pack(150, 150, 162), rimB: pack(64, 64, 74),
+      spindle: pack(205, 205, 215), silver: pack(196, 196, 208), silverLo: pack(120, 120, 134),
+      base: pack(88, 88, 102), baseHi: pack(140, 140, 158), weight: pack(52, 52, 62),
+    };
+  }
+
+  function drawFrame() {
+    buf.fill(0);
+    for (let y = 2; y < FH + 2; y++) for (let x = 2; x < FW + 2; x++) buf[y * W + x] = C.shadow;
+    for (let y = 1; y < FH - 1; y++) {
+      const t = y / FH;
+      for (let x = 1; x < PLINTH_X1; x++) buf[y * W + x] = bayer(x, y) < 0.5 - t * 0.5 ? C.bgHi : C.bg;
+      for (let x = 80; x < FW - 1; x++) buf[y * W + x] = C.panel;
+      buf[y * W + 78] = C.line; buf[y * W + 79] = C.panelHi;
+    }
+    for (let x = 1; x < FW - 1; x++) { buf[W + x] = x < 78 ? C.bevel : C.panelHi; buf[(FH - 2) * W + x] = x < 78 ? C.bgLo : C.panelLo; }
+    for (let y = 1; y < FH - 1; y++) { buf[y * W + 1] = C.bevel; buf[y * W + FW - 2] = C.panelLo; }
+    for (let x = 0; x < FW; x++) { buf[x] = C.border; buf[(FH - 1) * W + x] = C.border; }
+    for (let y = 0; y < FH; y++) { buf[y * W] = C.border; buf[y * W + FW - 1] = C.border; }
+    const since = performance.now() - D.pingAt;
+    if (since < 1600 && Math.floor(since / 200) % 2 === 0) {   // "here I am" blink
+      for (let x = 0; x < FW; x++) { buf[x] = buf[W + x] = buf[(FH - 1) * W + x] = buf[(FH - 2) * W + x] = C.accent; }
+      for (let y = 0; y < FH; y++) { buf[y * W] = buf[y * W + 1] = buf[y * W + FW - 1] = buf[y * W + FW - 2] = C.accent; }
+    }
+    buf[0] = 0; buf[FW - 1] = 0; buf[(FH - 1) * W] = 0; buf[(FH - 1) * W + FW - 1] = C.shadow;
+  }
+
+  function drawPlatter() {
+    for (let y = CY - R_PLAT - 2; y <= CY + R_PLAT + 3; y++) for (let x = CX - R_PLAT - 2; x <= CX + R_PLAT + 3; x++) {
+      const dx = x + 0.5 - CX, dy = y + 0.5 - CY, d = Math.hypot(dx, dy);
+      if (d <= R_PLAT) {
+        let c;
+        if (d > R_PLAT - 2) {
+          const a = Math.atan2(dy, dx) - D.theta;
+          const k = Math.floor((((a / TAU) % 1) + 1) % 1 * 44);
+          c = d > R_PLAT - 0.9 ? C.rimB : k & 1 ? C.rimB : C.rimA;
+        } else c = d < 1.2 ? C.spindle : Math.floor(d / 3) & 1 ? C.matA : C.matB;
+        pxClip(x, y, c, 2, 2, PLINTH_X1, FH - 2);
+      } else if (Math.hypot(dx - 1.5, dy - 2) <= R_PLAT) pxClip(x, y, C.bgLo, 2, 2, PLINTH_X1, FH - 2);
+    }
+  }
+
+  const SPECKS = [[20, 0.3], [25, 2.4], [16, 4.1], [27, 5.2]];
+  function drawRecord() {
+    const cx = CX + Math.round(D.ox), cy = CY + Math.round(D.oy);
+    const c = Math.cos(D.theta), s = Math.sin(D.theta);
+    const lab = D.label, G = C.groove;
+    for (let y = cy - R_REC - 1; y <= cy + R_REC; y++) {
+      if (y < 2 || y >= FH - 2) continue;
+      for (let x = cx - R_REC - 1; x <= cx + R_REC; x++) {
+        if (x < 2 || x >= PLINTH_X1) continue;
+        const dx = x + 0.5 - cx, dy = y + 0.5 - cy, d = Math.hypot(dx, dy);
+        if (d > R_REC) continue;
+        let col;
+        if (d < R_LAB) {
+          if (d < 1.1) col = C.spindle;
+          else {
+            const u = dx * c + dy * s, v = -dx * s + dy * c;
+            col = lab[clamp(Math.floor(v + R_LAB), 0, LS - 1) * LS + clamp(Math.floor(u + R_LAB), 0, LS - 1)];
+          }
+        } else if (d < R_LAB + 1) col = G[0];
+        else {
+          let k = Math.floor(d) & 1;
+          if (d > R_REC - 1) k = 2;
+          else if (d < R_LAB + 2.5) k = 0;               // run-out groove
+          const lobe = Math.pow(Math.max(0, Math.cos(2 * (Math.atan2(dy, dx) - SHEEN))), 5) * 0.85;
+          if (lobe > bayer(x, y)) k += 2;
+          if (lobe > 0.55 && lobe * 0.7 > bayer(x + 2, y + 1)) k += 1;
+          col = G[Math.min(5, k)];
+        }
+        buf[y * W + x] = col;
+      }
+    }
+    for (const [r, a0] of SPECKS) {
+      const a = a0 + D.theta;
+      pxClip(cx + Math.cos(a) * r, cy + Math.sin(a) * r, G[4], 2, 2, PLINTH_X1, FH - 2);
+    }
+  }
+
+  function drawArmShape(ox, oy, a, shadowCol) {
+    const dx = Math.cos(a), dy = Math.sin(a), nx = -dy, ny = dx;
+    const P = (t, s) => [PIV.x + ox + dx * t + nx * s, PIV.y + oy + dy * t + ny * s];
+    const plot = (t, s, col) => { const [x, y] = P(t, s); px(Math.round(x), Math.round(y), col); };
+    for (let t = -9; t <= -3; t += 0.5) for (let s = -2; s <= 2; s += 0.5) plot(t, s, shadowCol || (s < -1 ? C.silverLo : C.weight));
+    const [x0, y0] = P(0, 0), [x1, y1] = P(ARM - 6, 0);
+    line(x0, y0, x1, y1, shadowCol || C.silverLo, 2);
+    if (!shadowCol) line(x0, y0, x1, y1, C.silver, 1);
+    for (let t = ARM - 6; t <= ARM; t += 0.5) for (let s = -1.5; s <= 1.5; s += 0.5) plot(t, s, shadowCol || (t > ARM - 1 ? C.silverLo : C.accent));
+    if (!shadowCol) plot(ARM + 0.5, 0, C.spindle);
+  }
+  function drawArm() {
+    fillRect(72, 47, 3, 3, C.bgLo); fillRect(73, 48, 1, 1, C.silverLo);  // arm rest
+    const lift = Math.round(D.lift);
+    drawArmShape(1 + lift, 1 + lift, D.arm, C.bgLo);
+    drawArmShape(0, -lift, D.arm, null);
+    for (let y = -5; y <= 5; y++) for (let x = -5; x <= 5; x++) {
+      const d = Math.hypot(x, y);
+      if (d > 4.6) continue;
+      px(PIV.x + x, PIV.y + y, d > 3.8 ? C.line : x + y < -2 ? C.baseHi : C.base);
+    }
+    fillRect(PIV.x - 1, PIV.y - 1, 2, 2, C.line);
+  }
+
+  function statusText() {
+    if (hover.kind === 'sleeve' && D.recents[hover.i]) return 'PLAY AGAIN';
+    if (hover.kind === 'close') return 'QUIT';
+    if (hover.kind === 'grip') return 'DRAG TO RESIZE';
+    if (!S.heard) return 'LOADING';
+    if (!S.running) return 'SPOTIFY CLOSED';
+    if (!S.authorized) return 'NEEDS ACCESS';
+    if (seek.active && S.track) return 'SEEK ' + fmt(progressForAngle(seek.angle) * S.track.duration / 1000);
+    if (busy()) return 'CHANGING';
+    if (!S.track || S.state === 'stopped') return 'STOPPED';
+    if (isAd(S.track)) return 'AD BREAK';
+    return S.state === 'playing' ? 'NOW SPINNING' : 'PAUSED';
+  }
+  function infoLines() {
+    if (hover.kind === 'sleeve' && D.recents[hover.i]) return [D.recents[hover.i].name, D.recents[hover.i].artist];
+    if (!S.heard) return ['Vinyl', 'Waking up'];
+    if (!S.running) return ['Open Spotify', 'Click the platter'];
+    if (!S.authorized) return ['Allow control', 'Click the platter'];
+    if (D.track) return [D.track.name || 'Unknown', D.track.artist || ''];
+    return ['Nothing playing', 'Pick a song'];
+  }
+
+  function drawPanel(now) {
+    const st = statusText();
+    tiny(st, PX, 4, C.dim);
+    if (st === 'NOW SPINNING') { // little level meter
+      const bx = PX + tinyWidth(st) + 3;
+      for (let i = 0; i < 3; i++) {
+        const h = 1 + Math.round((Math.sin(now / 140 + i * 2.1) * 0.5 + 0.5) * 3 + (Math.sin(now / 67 + i) > 0.6 ? 1 : 0));
+        fillRect(bx + i * 2, 9 - h, 1, h, C.accent);
+      }
+    }
+    const xc = hover.kind === 'close' ? C.accent : C.dim;
+    for (let i = 0; i < 5; i++) { px(CLOSE.x + i, CLOSE.y + i, xc); px(CLOSE.x + 4 - i, CLOSE.y + i, xc); }
+
+    const [title, artist] = infoLines();
+    textLine('title', title, PX, 12, PX1 - PX, C.text, C.line);
+    textLine('artist', artist, PX, 23, PX1 - PX, C.accent, C.line);
+
+    const hasTrack = !!(S.track && S.running && S.authorized && S.state !== 'stopped');
+    const p = seek.active ? progressForAngle(seek.angle) : hasTrack ? progress() : 0;
+    const fill = Math.round(BAR.w * p);
+    for (let x = 0; x < BAR.w; x++) for (let y = 0; y < BAR.h; y++) {
+      const on = x < fill;
+      buf[(BAR.y + y) * W + BAR.x + x] = on ? (y === 0 ? C.text : C.accent) : (x % 8 === 7 ? C.panelHi : C.panelLo);
+    }
+    if (hasTrack) fillRect(BAR.x + Math.min(fill, BAR.w - 1), BAR.y - 1, 1, BAR.h + 2, C.text);
+    const dur = hasTrack ? S.track.duration / 1000 : 0;
+    const left = hasTrack ? fmt(seek.active ? p * dur : curPos()) : '-:--';
+    const right = hasTrack ? fmt(dur) : '-:--';
+    tiny(left, BAR.x, 43, C.dim);
+    tiny(right, BAR.x + BAR.w - tinyWidth(right), 43, C.dim);
+
+    tiny('RECENT', PX, 52, C.dim);
+    for (let i = 0; i < SLV.n; i++) {
+      const r = D.recents[i], x = SLV.x + i * SLV.step;
+      let y = SLV.y;
+      if (r && hover.kind === 'sleeve' && hover.i === i) y -= 2;
+      if (i === 0 && now - D.popAt < 450) y -= Math.round(Math.sin(((now - D.popAt) / 450) * Math.PI) * 4);
+      if (!r) {
+        for (let k = 0; k < SLV.s; k += 2) { px(x + k, SLV.y, C.panelHi); px(x + k, SLV.y + SLV.s - 1, C.panelHi); px(x, SLV.y + k, C.panelHi); px(x + SLV.s - 1, SLV.y + k, C.panelHi); }
+        continue;
+      }
+      const a = ART.get(r.artUrl), tex = a ? a.sleeve : defaultSleeve(r.id);
+      const edge = hover.kind === 'sleeve' && hover.i === i ? C.text : C.border;
+      fillRect(x - 1, y - 1, SLV.s + 2, SLV.s + 2, edge);
+      for (let j = 0; j < SLV.s; j++) for (let k = 0; k < SLV.s; k++) buf[(y + j) * W + x + k] = tex[j * SLV.s + k];
+    }
+  }
+
+  function drawGrip() {
+    const c = hover.kind === 'grip' ? C.text : C.dim;
+    px(145, 72, c); px(143, 74, c); px(145, 74, c);
+  }
+
+  function render(now) {
+    colors();
+    drawFrame();
+    drawPlatter();
+    if (D.present) drawRecord();
+    drawArm();
+    fillRect(4, FH - 5, 2, 2, S.state === 'playing' && S.running ? C.accent : C.bgLo);  // power LED
+    drawPanel(now);
+    drawGrip();
+    g.putImageData(frame, 0, 0);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Main loop
+  // ---------------------------------------------------------------------------
+  let lastT = performance.now(), prevLift = D.lift;
+  let frames = 0, lastRaf = 0, maxGap = 0;
+  const reported = new Set();
+  function loop(now) {
+    requestAnimationFrame(loop);   // asked for first, so one bad frame can never stop the animation
+    frames++;
+    if (lastRaf && frames > 30) maxGap = Math.max(maxGap, now - lastRaf);   // longest pause between frames
+    lastRaf = now;
+    // Full speed while anything moves; about 12 fps when the record is still, to save battery.
+    const still = S.state !== 'playing' && !busy() && Math.abs(D.omega) < 0.01 && D.palT >= 1 && !seek.active && !recDrag.active && D.ox === 0;
+    if (still && now - lastT < 80) return;
+    const dt = Math.min(0.05, Math.max(0, (now - lastT) / 1000));
+    lastT = now;
+    try { step(dt, now); }
+    catch (err) {
+      const text = String((err && err.stack) || err);
+      if (!reported.has(text)) { reported.add(text); send({ cmd: 'log', text: 'Frame error: ' + text }); }
+    }
+  }
+  function step(dt, now) {
+    if (S.heard) { if (busy()) tickSeq(dt); else idle(dt); }
+    if (recDrag.active && recDrag.moved && D.present) {
+      // The hand holds the record: it turns only as the hand moves, and the platter catches up after.
+      D.omega = 0;
+      D.theta = (D.theta + recDrag.turn + TAU) % TAU;
+      recDrag.speed += (recDrag.dist / Math.max(dt, 1e-3) - recDrag.speed) * Math.min(1, dt * 25);
+      Sound.scratch(recDrag.speed);
+      recDrag.turn = 0; recDrag.dist = 0;
+    } else {
+      const spin = S.running && S.state === 'playing' ? OMEGA : 0;
+      D.omega += (spin - D.omega) * Math.min(1, dt * 2.2);
+      D.theta = (D.theta + D.omega * dt + TAU) % TAU;
+    }
+    if (D.palT < 1) { D.palT = Math.min(1, D.palT + dt / 0.9); D.pal = lerpPal(D.palFrom, D.palTo, easeInOut(D.palT)); }
+    if (prevLift > 0 && D.lift === 0 && D.present) Sound.thunk();
+    prevLift = D.lift;
+    Sound.setCrackle(D.present && D.lift === 0 && S.state === 'playing' && D.oy === 0);
+    render(now);
+  }
+  requestAnimationFrame(loop);
+  // Lets tests (and the app's snapshot debug aid) run frames without the display.
+  window.VinylDebug = {
+    advance(sec) { for (let k = 0; k < Math.round(sec * 60); k++) step(1 / 60, performance.now()); },
+    info() { return JSON.stringify({ frames, maxGap: Math.round(maxGap), vis: document.visibilityState, w: innerWidth, h: innerHeight, heard: S.heard, present: D.present }); },
+    S, D, busy,
+  };
+
+  // ---------------------------------------------------------------------------
+  // Input: click record = play/pause, drag or swipe = skip, drag the arm = seek
+  // ---------------------------------------------------------------------------
+  function artPoint(e) {
+    const r = cv.getBoundingClientRect();
+    return [((e.clientX - r.left) * W) / r.width, ((e.clientY - r.top) * H) / r.height];
+  }
+  function hitTest(x, y) {
+    if (x >= 137 && x < 147 && y >= 0 && y < 10) return { kind: 'close' };
+    if (x >= 138 && x < FW && y >= 72 && y < FH) return { kind: 'grip' };
+    if (y >= SLV.y - 3 && y < SLV.y + SLV.s + 1 && x >= SLV.x - 1) {
+      const i = Math.floor((x - SLV.x + 1) / SLV.step);
+      if (i >= 0 && i < SLV.n && D.recents[i]) return { kind: 'sleeve', i };
+    }
+    if (x >= BAR.x - 1 && x <= BAR.x + BAR.w && y >= BAR.y - 3 && y <= BAR.y + BAR.h + 3) return { kind: 'bar' };
+    const [nx, ny] = needleAt(D.arm);
+    if (D.present && Math.hypot(x - nx, y - (ny - D.lift)) < 6) return { kind: 'arm' };
+    if (x < PLINTH_X1 && Math.hypot(x - CX, y - CY) < R_PLAT) return { kind: 'record' };
+    return { kind: null };
+  }
+  let down = null;
+  cv.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    Sound.unlock();
+    const [x, y] = artPoint(e), h = hitTest(x, y);
+    down = h;
+    cv.setPointerCapture(e.pointerId);
+    if (h.kind === 'arm' && S.track && !busy()) { seek.active = true; seek.angle = D.arm; }
+    else if (h.kind === 'record') {
+      Object.assign(recDrag, { active: true, x0: x, y0: y, px: x, py: y, moved: false, turn: 0, dist: 0, speed: 0 });
+    }
+  });
+  cv.addEventListener('pointermove', (e) => {
+    const [x, y] = artPoint(e);
+    if (seek.active) { seek.angle = clamp(Math.atan2(y - PIV.y, x - PIV.x), A_START, A_END); return; }
+    if (recDrag.active) {
+      const dx = x - recDrag.x0;
+      if (Math.abs(dx) > 1.5 || Math.abs(y - recDrag.y0) > 1.5) recDrag.moved = true;
+      if (recDrag.moved && D.present && !busy()) {
+        D.ox = clamp(dx, -28, 28);
+        // Turn the record around its centre by the hand's movement (cross product over radius squared).
+        const rx = recDrag.px - (CX + D.ox), ry = recDrag.py - CY, mx = x - recDrag.px, my = y - recDrag.py;
+        recDrag.turn += (rx * my - ry * mx) / Math.max(100, rx * rx + ry * ry);
+        recDrag.dist += Math.hypot(mx, my);
+      }
+      recDrag.px = x; recDrag.py = y;
+      return;
+    }
+    const h = hitTest(x, y);
+    hover.kind = h.kind === 'sleeve' || h.kind === 'close' || h.kind === 'grip' ? h.kind : null;
+    hover.i = h.i ?? -1;
+    cv.style.cursor = h.kind === 'grip' ? 'nwse-resize' : h.kind ? 'pointer' : 'default';
+  });
+  function pointerEnd(e) {
+    const [x, y] = artPoint(e);
+    if (seek.active) {
+      seek.active = false;
+      if (S.track) {
+        const pos = progressForAngle(seek.angle) * S.track.duration / 1000;
+        S.pos = pos; S.posAt = performance.now(); S.holdUntil = S.posAt + 600;
+        send({ cmd: 'seek', pos });
+      }
+    } else if (recDrag.active) {
+      recDrag.active = false;
+      Sound.scratch(0);
+      const dx = x - recDrag.x0;
+      if (!recDrag.moved) togglePlay();
+      else if (dx < -10) fling('next', true);
+      else if (dx > 10) fling('prev', true);
+    } else if (down) {
+      const h = hitTest(x, y);
+      if (h.kind === 'close' && down.kind === 'close') send({ cmd: 'quit' });
+      if (h.kind === 'sleeve' && down.kind === 'sleeve' && h.i === down.i) send({ cmd: 'play', id: D.recents[h.i].id });
+      if (h.kind === 'bar' && down.kind === 'bar' && S.track && S.running) {
+        const pos = clamp((x - BAR.x) / BAR.w, 0, 1) * S.track.duration / 1000;
+        S.pos = pos; S.posAt = performance.now(); S.holdUntil = S.posAt + 600;
+        send({ cmd: 'seek', pos });
+      }
+    }
+    down = null;
+  }
+  cv.addEventListener('pointerup', pointerEnd);
+  cv.addEventListener('pointercancel', () => { seek.active = false; recDrag.active = false; Sound.scratch(0); down = null; });
+  cv.addEventListener('pointerleave', () => { if (!down) { hover.kind = null; cv.style.cursor = 'default'; } });
+
+  let wheelAcc = 0, wheelAt = 0, wheelLock = 0;
+  cv.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    const now = performance.now();
+    if (now - wheelAt > 250) wheelAcc = 0;
+    wheelAt = now;
+    if (Math.abs(e.deltaX) <= Math.abs(e.deltaY) || now < wheelLock) return;
+    wheelAcc += e.deltaX;
+    if (Math.abs(wheelAcc) > 45) { fling(wheelAcc > 0 ? 'next' : 'prev'); wheelAcc = 0; wheelLock = now + 900; }
+  }, { passive: false });
+
+  addEventListener('keydown', (e) => {
+    Sound.unlock();
+    if (e.metaKey && (e.key === '=' || e.key === '+')) { e.preventDefault(); send({ cmd: 'bigger' }); }
+    else if (e.metaKey && e.key === '-') { e.preventDefault(); send({ cmd: 'smaller' }); }
+    else if (e.metaKey) return;
+    else if (e.key === ' ') { e.preventDefault(); togglePlay(); }
+    else if (e.key === 'ArrowRight') fling('next');
+    else if (e.key === 'ArrowLeft') fling('prev');
+    else if (e.key === 'm' || e.key === 'M') send({ cmd: 'cycleCrackle' });
+  });
+
+  // ---------------------------------------------------------------------------
+  // Bridge to the Mac app
+  // ---------------------------------------------------------------------------
+  const bridge = IN_APP ? window.webkit.messageHandlers.vinyl : null;
+  function send(o) { if (bridge) bridge.postMessage(o); else Demo.handle(o); }
+  // Page errors go to the app's log (Console.app, process Vinyl), since the app has no inspector.
+  if (bridge) {
+    addEventListener('error', (e) => send({ cmd: 'log', text: `${e.message} (line ${e.lineno})` }));
+    addEventListener('unhandledrejection', (e) => send({ cmd: 'log', text: `Unhandled: ${e.reason}` }));
+  }
+
+  window.Vinyl = {
+    receive(m) {
+      if (!m) return;
+      if (m.type === 'state') {
+        const now = performance.now(), est = curPos(), t = m.track || null;
+        const same = t && S.track && t.id === S.track.id;
+        S.running = !!m.running; S.authorized = m.authorized !== false; S.heard = true;
+        if (!(same && now < S.holdUntil)) {
+          S.state = m.state || 'stopped';
+          if (!same || S.state !== 'playing' || Math.abs(est - (m.position || 0)) > 0.75) { S.pos = m.position || 0; S.posAt = now; }
+        }
+        S.track = t;
+        S.recents = Array.isArray(m.recents) ? m.recents : [];
+      } else if (m.type === 'art' && m.url && m.data) {
+        loadArt(m.url, m.data);
+      } else if (m.type === 'ping') {
+        D.pingAt = performance.now();
+      } else if (m.type === 'settings') {
+        if (m.scale) setScale(m.scale);
+        if (m.crackle) Sound.setLevel(m.crackle);
+      }
+    },
+  };
+
+  // ---------------------------------------------------------------------------
+  // Demo mode (opened in a normal browser, no Mac app around it)
+  // ---------------------------------------------------------------------------
+  const Demo = (() => {
+    const tracks = [
+      { id: 'spotify:track:demo1', name: 'Midnight Static', artist: 'The Low Tones', duration: 42000, pal: ['#1d3557', '#e63946', '#f1faee'] },
+      { id: 'spotify:track:demo2', name: 'Çay Saati Şarkısı', artist: 'Kaset Kulübü', duration: 38000, pal: ['#2a9d8f', '#e9c46a', '#264653'] },
+      { id: 'spotify:track:demo3', name: 'A very long song title that has to scroll', artist: 'Marquee Brothers and Friends', duration: 45000, pal: ['#6a0572', '#ff9f1c', '#ffbf69'] },
+      { id: 'spotify:track:demo4', name: 'Ghost Signal', artist: 'Night Bus', duration: 40000, pal: ['#0b132b', '#5bc0be', '#f4f1de'] },
+    ];
+    const q = new URLSearchParams(location.search);
+    let i = 0, state = 'playing', pos = 3, last = performance.now(), recents = [];
+    let running = q.get('mode') !== 'closed', authorized = q.get('mode') !== 'denied';
+    const levels = ['off', 'soft', 'loud'];
+    let demoScale = Number(q.get('scale')) || 4;
+    let level = 'soft';
+    const obj = (t) => ({ id: t.id, name: t.name, artist: t.artist, album: '', artUrl: 'demo:' + t.id, duration: t.duration });
+    function art(t, k) {
+      const c = document.createElement('canvas'); c.width = c.height = 64;
+      const x = c.getContext('2d');
+      x.fillStyle = t.pal[0]; x.fillRect(0, 0, 64, 64);
+      x.fillStyle = t.pal[1]; x.beginPath(); x.arc(20 + k * 8, 26, 17, 0, TAU); x.fill();
+      x.fillStyle = t.pal[2]; for (let r = 0; r < 4; r++) x.fillRect(0, 46 + r * 5, 64, 2);
+      x.fillRect(44 - k * 6, 6, 10, 10);
+      return c.toDataURL();
+    }
+    function change(n) {
+      const prev = tracks[i];
+      i = (n + tracks.length) % tracks.length;
+      recents = [prev, ...recents.filter((r) => r.id !== prev.id && r.id !== tracks[i].id)].slice(0, 5);
+      pos = 0;
+    }
+    function push() {
+      Vinyl.receive({
+        type: 'state', running, authorized, state: running && authorized ? state : 'stopped',
+        track: running && authorized ? obj(tracks[i]) : null, position: pos, recents: recents.map(obj),
+      });
+    }
+    function tick() {
+      const now = performance.now();
+      if (state === 'playing' && running) pos += (now - last) / 1000;
+      last = now;
+      if (pos * 1000 >= tracks[i].duration) change(i + 1);
+      push();
+    }
+    function handle(o) {
+      switch (o.cmd) {
+        case 'playpause': state = state === 'playing' ? 'paused' : 'playing'; break;
+        case 'next': change(i + 1); break;
+        case 'prev': if (pos > 3) pos = 0; else change(i - 1); break;
+        case 'seek': pos = o.pos; break;
+        case 'play': { const k = tracks.findIndex((t) => t.id === o.id); if (k >= 0) change(k); break; }
+        case 'openSpotify': running = true; break;
+        case 'openSettings': authorized = true; break;
+        case 'bigger': demoScale = Math.min(8, demoScale + 1); setScale(demoScale); break;
+        case 'smaller': demoScale = Math.max(2, demoScale - 1); setScale(demoScale); break;
+        case 'cycleCrackle': level = levels[(levels.indexOf(level) + 1) % 3]; Vinyl.receive({ type: 'settings', crackle: level }); break;
+        default: break;
+      }
+      last = performance.now();
+      setTimeout(push, 150);
+    }
+    function start() {
+      document.body.classList.add('demo');
+      const p = document.createElement('p');
+      p.textContent = 'Demo mode. Click the record to pause, drag it sideways to skip, drag the arm to seek, press M for crackle level.';
+      document.body.appendChild(p);
+      tracks.forEach((t, k) => Vinyl.receive({ type: 'art', url: 'demo:' + t.id, data: art(t, k) }));
+      Vinyl.receive({ type: 'settings', scale: demoScale, crackle: level });
+      setTimeout(tick, 500);
+      setInterval(tick, 1000);
+    }
+    return { handle, start };
+  })();
+
+  if (bridge) {
+    bridge.postMessage({ cmd: 'regions', rects: CONTROL_REGIONS });
+    bridge.postMessage({ cmd: 'ready' });
+  } else {
+    Demo.start();
+  }
+})();
+</script>
+</body>
+</html>
