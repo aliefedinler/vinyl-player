@@ -249,10 +249,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
 
     private var lastSnap = Snapshot()
     private var lastSnapAt = Date()
-    private let spotifyWeb = SpotifyWeb()
-    private var likedCache: [String: Bool] = [:]
-    private var likeCheckedAt: [String: Date] = [:]
-    private var likeChecking = Set<String>()
     private var statusItem: NSStatusItem?
     private var statusFrames: [NSImage] = []
     private var statusStep = 0
@@ -309,13 +305,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
 
-        spotifyWeb.onChange = { [weak self] in
-            guard let self else { return }
-            self.likedCache.removeAll(); self.likeCheckedAt.removeAll()
-            if let id = self.lastSnap.track?.id { self.refreshLiked(id, force: true) }
-            self.pushState()
-        }
-        spotifyWeb.onError = { [weak self] text in self?.showProblem("Likes", text) }
         if menuBar { setMenuBar(true) }
 
         timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in self?.poll() }
@@ -515,6 +504,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         }
     }
 
+    // MARK: Web view
+
+    /// The page is the app's own file. It may not navigate anywhere else (a link, a redirect, a frame),
+    /// so nothing from the web can ever reach the message handler that controls Spotify.
+    func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        let ownPage = action.request.url?.isFileURL == true && action.targetFrame?.isMainFrame == true
+        decisionHandler(ownPage ? .allow : .cancel)
+    }
+
     // MARK: Polling
 
     /// Reads now, and again shortly after, once Spotify has settled (artwork, position).
@@ -565,7 +564,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         }
         ensureArt(snap.track?.artUrl)
         recents.forEach { ensureArt($0.artUrl) }
-        if let id = snap.track?.id { refreshLiked(id) }
         lastSnap = snap
         lastSnapAt = Date()
         pushState()
@@ -579,88 +577,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         var message: [String: Any] = [
             "type": "state", "running": snap.running, "authorized": snap.authorized,
             "state": snap.state, "position": snap.position + elapsed,
-            "recents": recents.map(\.json), "likeConnected": spotifyWeb.isConnected,
+            "recents": recents.map(\.json),
         ]
         message["track"] = snap.track?.json ?? NSNull()
         message["volume"] = snap.volume ?? NSNull()
         message["shuffle"] = snap.shuffling ?? NSNull()
         message["repeat"] = snap.repeating ?? NSNull()
-        message["liked"] = snap.track.flatMap { likedCache[$0.id] } ?? NSNull()
         sendToPage(message)
-    }
-
-    // MARK: Likes
-
-    /// Asks Spotify whether a song is liked: when it first plays, then at most every 15 seconds,
-    /// so a like made in Spotify itself shows up here too.
-    private func refreshLiked(_ id: String, force: Bool = false) {
-        guard spotifyWeb.isConnected, id.hasPrefix("spotify:track:"), !likeChecking.contains(id) else { return }
-        if !force, let at = likeCheckedAt[id], Date().timeIntervalSince(at) < 15 { return }
-        likeCheckedAt[id] = Date()
-        likeChecking.insert(id)
-        spotifyWeb.isSaved(id) { [weak self] saved in
-            guard let self else { return }
-            self.likeChecking.remove(id)
-            if let saved, self.likedCache[id] != saved { self.likedCache[id] = saved; self.pushState() }
-        }
-    }
-
-    private func setLiked(_ id: String, _ on: Bool) {
-        guard spotifyWeb.isConnected, id.hasPrefix("spotify:track:") else { return }
-        likedCache[id] = on
-        likeCheckedAt[id] = Date()
-        pushState()
-        spotifyWeb.setSaved(id, on) { [weak self] ok in
-            guard let self, !ok else { return }
-            self.likedCache[id] = !on
-            self.pushState()
-            self.showProblem("Likes", "Spotify did not save that change. If this keeps happening, your Spotify developer app may need you added under User Management, and Spotify requires its owner to have Premium.")
-        }
-    }
-
-    /// Asks for the Client ID of the user's own Spotify developer app, then starts the sign-in.
-    private func showLikeSetup() {
-        NSApp.activate(ignoringOtherApps: true)
-        let alert = NSAlert()
-        alert.messageText = "Connect Spotify for likes"
-        alert.informativeText = """
-        Liking a song needs the Spotify Web API, and that needs a developer app of your own. It is free, but Spotify requires its owner to have Premium.
-
-        1. Click Open Dashboard, sign in and create an app. Tick Web API.
-        2. Add the redirect URI below to the app.
-        3. Copy the app's Client ID, paste it here and click Connect. Your browser opens so you can approve.
-        """
-        let box = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 100))
-        let uriLabel = NSTextField(labelWithString: "Redirect URI")
-        uriLabel.frame = NSRect(x: 0, y: 78, width: 320, height: 18)
-        let uriField = NSTextField(string: SpotifyWeb.redirectURI)
-        uriField.isEditable = false
-        uriField.isSelectable = true
-        uriField.frame = NSRect(x: 0, y: 54, width: 320, height: 22)
-        let idLabel = NSTextField(labelWithString: "Client ID")
-        idLabel.frame = NSRect(x: 0, y: 28, width: 320, height: 18)
-        let idField = NSTextField(string: spotifyWeb.clientID ?? "")
-        idField.placeholderString = "Paste the Client ID"
-        idField.frame = NSRect(x: 0, y: 4, width: 320, height: 22)
-        [uriLabel, uriField, idLabel, idField].forEach(box.addSubview)
-        alert.accessoryView = box
-        alert.addButton(withTitle: "Connect")
-        alert.addButton(withTitle: "Open Dashboard")
-        alert.addButton(withTitle: "Cancel")
-        alert.window.initialFirstResponder = idField
-        let answer = alert.runModal()
-        if answer == .alertSecondButtonReturn {
-            if let url = URL(string: "https://developer.spotify.com/dashboard") { NSWorkspace.shared.open(url) }
-            DispatchQueue.main.async { [weak self] in self?.showLikeSetup() }
-            return
-        }
-        guard answer == .alertFirstButtonReturn else { return }
-        let id = idField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard id.range(of: "^[A-Za-z0-9]{16,64}$", options: .regularExpression) != nil else {
-            showProblem("Likes", "That does not look like a Client ID. It is a string of letters and digits on your Spotify app's page.")
-            return
-        }
-        spotifyWeb.connect(clientID: id)
     }
 
     private func showProblem(_ title: String, _ text: String) {
@@ -769,11 +692,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             if let on = body["on"] as? Bool { command("set shuffling to \(on)") }
         case "repeat":
             if let on = body["on"] as? Bool { command("set repeating to \(on)") }
-        case "like":
-            if let id = body["id"] as? String, let on = body["on"] as? Bool,
-               id.range(of: "^spotify:track:[A-Za-z0-9]+$", options: .regularExpression) != nil { setLiked(id, on) }
-        case "likeSetup":
-            DispatchQueue.main.async { [weak self] in self?.showLikeSetup() }
         case "toggleMini":
             setMini(!mini)
         case "cycleStyle":
@@ -954,12 +872,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         menu.addItem(MenuAction(login == .requiresApproval ? "Open at login (approve in Settings)" : "Open at login",
                                 checked: login == .enabled) { [unowned self] in self.toggleOpenAtLogin() })
         menu.addItem(MenuAction("Menu bar mode", checked: menuBar) { [unowned self] in self.setMenuBar(!self.menuBar) })
-        menu.addItem(.separator())
-        if spotifyWeb.isConnected {
-            menu.addItem(MenuAction("Disconnect likes") { [unowned self] in self.spotifyWeb.disconnect() })
-        } else {
-            menu.addItem(MenuAction("Connect Spotify for likes…") { [unowned self] in self.showLikeSetup() })
-        }
         menu.addItem(MenuAction("Open Spotify") { [unowned self] in self.openSpotify() })
         menu.addItem(.separator())
         menu.addItem(MenuAction("Quit Vinyl") { NSApp.terminate(nil) })

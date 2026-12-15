@@ -36,7 +36,6 @@
   const CLOSE = { x: 140, y: 3 };
   const SHUF = { x: 3, y: 3 }, RPT = { x: 3, y: 10 };   // shuffle and repeat switches (7x5 icons)
   const KNOB = { x: 71, y: 66, r: 4 };                  // volume knob, bottom right of the plinth
-  const HEART = { x: 110, y: 42 };                      // like button (7x6), between the times
   const MINI_FW = 80;                                   // frame width in mini mode: turntable only
   const STYLES = { wood: [112, 66, 36], chrome: [172, 174, 184], black: [24, 24, 28] };   // plinth colours
   const FONT = '10px "Pixelify Sans"';
@@ -46,7 +45,7 @@
   const TAU = Math.PI * 2;
 
   // Regions where a mouse-down is a control, not a window drag (sent to the app).
-  const CONTROL_REGIONS = [[1, 1, PLINTH_X1, FH - 2], [81, 33, 66, 16], [80, 57, 67, 17], [136, 0, 12, 11]];
+  const CONTROL_REGIONS = [[1, 1, PLINTH_X1, FH - 2], [81, 33, 66, 12], [80, 57, 67, 17], [136, 0, 12, 11]];
 
   // ---------------------------------------------------------------------------
   // Helpers
@@ -141,8 +140,6 @@
   const ICONS = {
     shuffle: ['XX...XX', '..X.XX.', '...X...', '..X.XX.', 'XX...XX'],
     repeat: ['.XXXXX.', 'X.....X', 'X...XXX', 'X....X.', '.XXX...'],
-    heart: ['.XX.XX.', 'XXXXXXX', 'XXXXXXX', '.XXXXX.', '..XXX..', '...X...'],
-    heartOff: ['.XX.XX.', 'X..X..X', 'X.....X', '.X...X.', '..X.X..', '...X...'],
   };
   function icon(name, x, y, c) {
     const rows = ICONS[name];
@@ -420,15 +417,14 @@
   // hold: the same idea for each switch, keyed by what was changed here.
   const S = {
     running: false, authorized: true, state: 'stopped', track: null, pos: 0, posAt: 0, recents: [], heard: false, holdUntil: 0,
-    volume: 50, shuffle: false, repeat: false, liked: null, likeOn: false,
-    hold: { volume: 0, shuffle: 0, repeat: 0, liked: 0 },
+    volume: 50, shuffle: false, repeat: false,
+    hold: { volume: 0, shuffle: 0, repeat: 0 },
   };
   const D = {
     track: null, present: false, ox: 0, oy: 0, theta: 0, omega: 0, arm: REST, lift: 2,
     label: defaultLabel(40), pal: DEFAULT_PAL, palFrom: DEFAULT_PAL, palTo: DEFAULT_PAL, palT: 1,
     recents: [], popAt: -9999, awaiting: false, awaitDir: '', outAt: 0, pingAt: -9999, lastRemain: 0,
     flip: { id: null, at: -9999, dir: 1 },   // a recent sleeve turned over to show its back
-    likePop: -9999,
   };
   const seek = { active: false, angle: REST };
   // px, py: last pointer point; turn: rotation the hand made since the last frame; dist: distance it moved.
@@ -454,7 +450,6 @@
   const flipShown = (id) => D.flip.id === id && D.flip.dir === 1 && performance.now() - D.flip.at >= FLIP_MS / 2;
   function unflip() { if (D.flip.id && D.flip.dir === 1) { D.flip.dir = -1; D.flip.at = performance.now(); } }
   const flippedTrack = () => (D.flip.id && D.flip.dir === 1 ? D.recents.find((r) => r.id === D.flip.id) : null);
-  const likeable = () => !MINI && S.running && S.authorized && !!S.track && /^spotify:track:/.test(S.track.id || '');
   function setVolume(v, final) {
     S.volume = clamp(Math.round(v), 0, 100);
     const now = performance.now();
@@ -465,13 +460,6 @@
     if (!S.running || !S.authorized) return;
     S[name] = !S[name]; S.hold[name] = performance.now() + 900;
     send({ cmd: name, on: S[name] });
-  }
-  function toggleLike() {
-    if (!likeable()) return;
-    if (!S.likeOn) { send({ cmd: 'likeSetup' }); return; }
-    S.liked = !S.liked; S.hold.liked = performance.now() + 2500;
-    if (S.liked) D.likePop = performance.now();
-    send({ cmd: 'like', id: S.track.id, on: S.liked });
   }
   function syncRecents() {
     const first = D.recents[0] && D.recents[0].id;
@@ -734,7 +722,6 @@
     if (knob.active || hover.kind === 'knob') return 'VOLUME ' + S.volume;
     if (hover.kind === 'shuffle') return S.shuffle ? 'SHUFFLE ON' : 'SHUFFLE OFF';
     if (hover.kind === 'repeat') return S.repeat ? 'REPEAT ON' : 'REPEAT OFF';
-    if (hover.kind === 'heart') return !S.likeOn ? 'SET UP LIKES' : S.liked ? 'LIKED' : 'LIKE IT';
     if (hover.kind === 'sleeve' && D.recents[hover.i]) return flipShown(D.recents[hover.i].id) ? 'CLICK TO PLAY' : 'CLICK TO FLIP';
     if (flippedTrack()) return 'CLICK TO PLAY';
     if (hover.kind === 'close') return MENUBAR ? 'HIDE' : 'QUIT';
@@ -793,10 +780,6 @@
     const right = hasTrack ? fmt(dur) : '-:--';
     tiny(left, BAR.x, 43, C.dim);
     tiny(right, BAR.x + BAR.w - tinyWidth(right), 43, C.dim);
-    if (likeable()) {
-      const pop = now - D.likePop < 260 ? 1 : 0, hov = hover.kind === 'heart';
-      icon(S.liked ? 'heart' : 'heartOff', HEART.x, HEART.y - pop, S.liked ? C.accent : hov ? C.text : S.likeOn ? C.dim : C.panelHi);
-    }
 
     tiny('RECENT', PX, 52, C.dim);
     for (let i = 0; i < SLV.n; i++) {
@@ -868,7 +851,7 @@
     lastRaf = now;
     // Full speed while anything moves; about 12 fps when the record is still, to save battery.
     const still = S.state !== 'playing' && !busy() && Math.abs(D.omega) < 0.01 && D.palT >= 1 && !seek.active && !recDrag.active && D.ox === 0
-      && !knob.active && now - D.flip.at > FLIP_MS + 40 && now - D.likePop > 300;
+      && !knob.active && now - D.flip.at > FLIP_MS + 40;
     if (still && now - lastT < 80) return;
     const dt = Math.min(0.05, Math.max(0, (now - lastT) / 1000));
     lastT = now;
@@ -924,7 +907,6 @@
     if (Math.hypot(x - KNOB.x - 0.5, y - KNOB.y - 0.5) < 6) return { kind: 'knob' };
     if (!MINI) {
       if (x >= 137 && x < 147 && y >= 0 && y < 10) return { kind: 'close' };
-      if (likeable() && inRect(x, y, HEART.x - 1, HEART.y - 1, 9, 8)) return { kind: 'heart' };
       if (y >= SLV.y - 3 && y < SLV.y + SLV.s + 1 && x >= SLV.x - 1) {
         const i = Math.floor((x - SLV.x + 1) / SLV.step);
         if (i >= 0 && i < SLV.n && D.recents[i]) return { kind: 'sleeve', i };
@@ -968,7 +950,7 @@
       return;
     }
     const h = hitTest(x, y);
-    hover.kind = ['sleeve', 'close', 'grip', 'shuffle', 'repeat', 'knob', 'heart'].includes(h.kind) ? h.kind : null;
+    hover.kind = ['sleeve', 'close', 'grip', 'shuffle', 'repeat', 'knob'].includes(h.kind) ? h.kind : null;
     hover.i = h.i ?? -1;
     cv.style.cursor = h.kind === 'grip' ? 'nwse-resize' : h.kind === 'knob' ? 'ns-resize' : h.kind ? 'pointer' : 'default';
   });
@@ -996,7 +978,6 @@
       const same = h.kind === down.kind;
       if (same && h.kind === 'close') send({ cmd: 'close' });
       if (same && (h.kind === 'shuffle' || h.kind === 'repeat')) toggleSwitch(h.kind);
-      if (same && h.kind === 'heart') toggleLike();
       if (same && h.kind === 'sleeve' && h.i === down.i) {   // first click turns it over, second plays it
         const r = D.recents[h.i];
         if (flipShown(r.id)) { send({ cmd: 'play', id: r.id }); unflip(); }
@@ -1044,7 +1025,6 @@
     else if (e.key === 'ArrowDown' && S.running) { e.preventDefault(); setVolume(S.volume - 5, true); }
     else if (e.key === 's' || e.key === 'S') toggleSwitch('shuffle');
     else if (e.key === 'r' || e.key === 'R') toggleSwitch('repeat');
-    else if (e.key === 'l' || e.key === 'L') toggleLike();
     else if (e.key === 'i' || e.key === 'I') send({ cmd: 'toggleMini' });
     else if (e.key === 't' || e.key === 'T') send({ cmd: 'cycleStyle' });
   });
@@ -1075,8 +1055,6 @@
         if (typeof m.volume === 'number' && now >= S.hold.volume && !knob.active) S.volume = m.volume;
         if (typeof m.shuffle === 'boolean' && now >= S.hold.shuffle) S.shuffle = m.shuffle;
         if (typeof m.repeat === 'boolean' && now >= S.hold.repeat) S.repeat = m.repeat;
-        S.likeOn = !!m.likeConnected;
-        if (!same || now >= S.hold.liked) S.liked = typeof m.liked === 'boolean' ? m.liked : null;
         S.track = t;
         S.recents = Array.isArray(m.recents) ? m.recents : [];
       } else if (m.type === 'art' && m.url && m.data) {
@@ -1110,7 +1088,7 @@
     let demoScale = Number(q.get('scale')) || 4;
     let level = 'soft', volume = 64, shuffle = false, repeat = true;
     let mini = q.get('mini') === '1', style = q.get('style') || 'album';
-    const liked = new Set(['spotify:track:demo2']), styles = ['album', 'wood', 'chrome', 'black'];
+    const styles = ['album', 'wood', 'chrome', 'black'];
     const obj = (t) => ({ id: t.id, name: t.name, artist: t.artist, album: t.name + ' (Demo LP)', artUrl: 'demo:' + t.id, duration: t.duration });
     function art(t, k) {
       const c = document.createElement('canvas'); c.width = c.height = 64;
@@ -1131,7 +1109,7 @@
       Vinyl.receive({
         type: 'state', running, authorized, state: running && authorized ? state : 'stopped',
         track: running && authorized ? obj(tracks[i]) : null, position: pos, recents: recents.map(obj),
-        volume, shuffle, repeat, liked: liked.has(tracks[i].id), likeConnected: true,
+        volume, shuffle, repeat,
       });
     }
     function tick() {
@@ -1156,7 +1134,6 @@
         case 'volume': volume = o.value; break;
         case 'shuffle': shuffle = o.on; break;
         case 'repeat': repeat = o.on; break;
-        case 'like': if (o.on) liked.add(o.id); else liked.delete(o.id); break;
         case 'toggleMini': mini = !mini; Vinyl.receive({ type: 'settings', mini }); break;
         case 'cycleStyle': style = styles[(styles.indexOf(style) + 1) % styles.length]; Vinyl.receive({ type: 'settings', style }); break;
         default: break;
@@ -1167,7 +1144,7 @@
     function start() {
       document.body.classList.add('demo');
       const p = document.createElement('p');
-      p.textContent = 'Demo mode. Click the record to pause, drag it sideways to skip, drag the arm to seek. Keys: M sounds, I mini mode, T style, S shuffle, R repeat, L like, Up/Down volume.';
+      p.textContent = 'Demo mode. Click the record to pause, drag it sideways to skip, drag the arm to seek. Keys: M sounds, I mini mode, T style, S shuffle, R repeat, Up/Down volume.';
       document.body.appendChild(p);
       tracks.forEach((t, k) => Vinyl.receive({ type: 'art', url: 'demo:' + t.id, data: art(t, k) }));
       Vinyl.receive({ type: 'settings', scale: demoScale, crackle: level, mini, style });
