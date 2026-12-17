@@ -27,7 +27,8 @@ The first time it runs, macOS asks whether Vinyl may control Spotify. Click OK. 
 ## Controls
 
 - Click the record: play or pause.
-- Drag the record sideways, or swipe two fingers on the trackpad: next or previous song.
+- Hold the record and turn it: clockwise moves forward in the song, counter-clockwise moves back. The faster you turn, the further it goes. The time shows while you turn and the song jumps there when you let go.
+- Swipe two fingers on the trackpad, or press Left/Right: next or previous song.
 - Drag the tonearm, or click the progress bar: jump within the song.
 - Click a sleeve under Recent: it turns over and shows the song, album and artist. Click it again to play that song. It turns back after a few seconds, or when you click elsewhere.
 - Volume knob (bottom right of the turntable): drag up or down, or scroll over it. Up and Down arrows also work.
@@ -35,7 +36,7 @@ The first time it runs, macOS asks whether Vinyl may control Spotify. Click OK. 
 - Drag anywhere else on the window: move it.
 - Resize: drag the dots in the bottom-right corner, pinch on the trackpad, or press Cmd + and Cmd -. Each screen remembers its own size, so the player can be big on a large monitor and small on the laptop.
 - Lost the window? Click Vinyl in the Dock: it blinks where it is. Click again within 4 seconds and it comes to the screen under your pointer. Right-click the Dock icon for Bring Window Here.
-- Scratch: hold the record and move it back and forth. The record stops under your hand and scratches with your movement (the sound is made by the app; Spotify's audio does not change). Let go more than a few pixels to the side to skip. Skips from the keys, the trackpad or Spotify itself get a short scratch too.
+- Scratch: while you hold and turn the record it stops under your hand and scratches with your movement (the sound is made by the app; Spotify's audio does not change). Skips get a short scratch too.
 - Right-click the player: bigger, smaller, bring window here, mini mode, turntable style, sounds (off, soft, loud), keep on top, open at login, menu bar mode, quit.
 - Mini mode shows only the turntable.
 - Turntable styles: album colors (follows the record), wood, chrome or black.

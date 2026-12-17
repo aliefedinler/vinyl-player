@@ -428,12 +428,15 @@
   };
   const seek = { active: false, angle: REST };
   // px, py: last pointer point; turn: rotation the hand made since the last frame; dist: distance it moved.
-  const recDrag = { active: false, x0: 0, y0: 0, moved: false, px: 0, py: 0, turn: 0, dist: 0, speed: 0 };
+  // jogStart/jogPos: turning the held record moves through the song like a jog wheel (seconds).
+  const recDrag = { active: false, x0: 0, y0: 0, moved: false, px: 0, py: 0, turn: 0, dist: 0, speed: 0, jogStart: null, jogPos: null };
+  const jogging = () => recDrag.active && recDrag.jogPos !== null;
   const hover = { kind: null, i: -1 };
   const knob = { active: false, y0: 0, v0: 0, sentAt: 0 };
 
   function curPos() {
     if (!S.track) return 0;
+    if (jogging()) return clamp(recDrag.jogPos, 0, (S.track.duration || 0) / 1000);
     const p = S.pos + (S.state === 'playing' ? (performance.now() - S.posAt) / 1000 : 0);
     return clamp(p, 0, (S.track.duration || 0) / 1000);
   }
@@ -730,6 +733,10 @@
     if (!S.running) return 'SPOTIFY CLOSED';
     if (!S.authorized) return 'NEEDS ACCESS';
     if (seek.active && S.track) return 'SEEK ' + fmt(progressForAngle(seek.angle) * S.track.duration / 1000);
+    if (jogging() && recDrag.moved) {
+      const d = recDrag.jogPos - recDrag.jogStart;
+      return Math.abs(d) < 0.5 ? 'TURN TO SEEK' : (d > 0 ? 'FORWARD +' : 'BACK -') + fmt(Math.abs(d));
+    }
     if (busy()) return 'CHANGING';
     if (!S.track || S.state === 'stopped') return 'STOPPED';
     if (isAd(S.track)) return 'AD BREAK';
@@ -868,6 +875,12 @@
       // The hand holds the record: it turns only as the hand moves, and the platter catches up after.
       D.omega = 0;
       D.theta = (D.theta + recDrag.turn + TAU) % TAU;
+      if (jogging() && S.track) {
+        // Clockwise is forward. A slow turn moves about 6 s per radian; a fast spin up to 6x that.
+        const w = Math.abs(recDrag.turn) / Math.max(dt, 1e-3);
+        const end = (S.track.duration || 0) / 1000;
+        recDrag.jogPos = clamp(recDrag.jogPos + recDrag.turn * 6 * (1 + Math.min(5, w / 4)), 0, end);
+      }
       recDrag.speed += (recDrag.dist / Math.max(dt, 1e-3) - recDrag.speed) * Math.min(1, dt * 25);
       Sound.scratch(recDrag.speed);
       recDrag.turn = 0; recDrag.dist = 0;
@@ -929,7 +942,8 @@
     if (h.kind === 'knob' && S.running && S.authorized) Object.assign(knob, { active: true, y0: y, v0: S.volume });
     else if (h.kind === 'arm' && S.track && !busy()) { seek.active = true; seek.angle = D.arm; }
     else if (h.kind === 'record') {
-      Object.assign(recDrag, { active: true, x0: x, y0: y, px: x, py: y, moved: false, turn: 0, dist: 0, speed: 0 });
+      const p = S.track && S.running && S.authorized && !isAd(S.track) ? curPos() : null;
+      Object.assign(recDrag, { active: true, x0: x, y0: y, px: x, py: y, moved: false, turn: 0, dist: 0, speed: 0, jogStart: p, jogPos: p });
     }
   });
   cv.addEventListener('pointermove', (e) => {
@@ -940,7 +954,6 @@
       const dx = x - recDrag.x0;
       if (Math.abs(dx) > 1.5 || Math.abs(y - recDrag.y0) > 1.5) recDrag.moved = true;
       if (recDrag.moved && D.present && !busy()) {
-        D.ox = clamp(dx, -28, 28);
         // Turn the record around its centre by the hand's movement (cross product over radius squared).
         const rx = recDrag.px - (CX + D.ox), ry = recDrag.py - CY, mx = x - recDrag.px, my = y - recDrag.py;
         recDrag.turn += (rx * my - ry * mx) / Math.max(100, rx * rx + ry * ry);
@@ -969,10 +982,13 @@
     } else if (recDrag.active) {
       recDrag.active = false;
       Sound.scratch(0);
-      const dx = x - recDrag.x0;
       if (!recDrag.moved) togglePlay();
-      else if (dx < -10) fling('next', true);
-      else if (dx > 10) fling('prev', true);
+      else if (recDrag.jogPos !== null && Math.abs(recDrag.jogPos - recDrag.jogStart) >= 0.5) {
+        const pos = recDrag.jogPos;
+        S.pos = pos; S.posAt = performance.now(); S.holdUntil = S.posAt + 600;
+        send({ cmd: 'seek', pos });
+      }
+      recDrag.jogPos = recDrag.jogStart = null;
     } else if (down) {
       const h = hitTest(x, y);
       const same = h.kind === down.kind;
@@ -992,7 +1008,7 @@
     down = null;
   }
   cv.addEventListener('pointerup', pointerEnd);
-  cv.addEventListener('pointercancel', () => { seek.active = false; recDrag.active = false; knob.active = false; Sound.scratch(0); down = null; });
+  cv.addEventListener('pointercancel', () => { seek.active = false; recDrag.active = false; recDrag.jogPos = recDrag.jogStart = null; knob.active = false; Sound.scratch(0); down = null; });
   cv.addEventListener('pointerleave', () => { if (!down) { hover.kind = null; cv.style.cursor = 'default'; } });
 
   let wheelAcc = 0, wheelAt = 0, wheelLock = 0;
@@ -1144,7 +1160,7 @@
     function start() {
       document.body.classList.add('demo');
       const p = document.createElement('p');
-      p.textContent = 'Demo mode. Click the record to pause, drag it sideways to skip, drag the arm to seek. Keys: M sounds, I mini mode, T style, S shuffle, R repeat, Up/Down volume.';
+      p.textContent = 'Demo mode. Click the record to pause, hold and turn it to move through the song, drag the arm to seek. Keys: M sounds, I mini mode, T style, S shuffle, R repeat, Up/Down volume.';
       document.body.appendChild(p);
       tracks.forEach((t, k) => Vinyl.receive({ type: 'art', url: 'demo:' + t.id, data: art(t, k) }));
       Vinyl.receive({ type: 'settings', scale: demoScale, crackle: level, mini, style });
