@@ -3,7 +3,10 @@
 <head>
 <meta charset="utf-8">
 <title>Vinyl</title>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Pixelify+Sans&display=block">
+<style>
+  /* Pixelify Sans ships with the app (SIL Open Font License, fonts/OFL.txt), so nothing loads from the web. */
+  @font-face { font-family: "Pixelify Sans"; src: url("fonts/PixelifySans.ttf") format("truetype"); font-display: block; }
+</style>
 <style>
   html, body { margin: 0; padding: 0; background: transparent; overflow: hidden; }
   body { -webkit-user-select: none; user-select: none; cursor: default; }
@@ -45,7 +48,7 @@
   const TAU = Math.PI * 2;
 
   // Regions where a mouse-down is a control, not a window drag (sent to the app).
-  const CONTROL_REGIONS = [[1, 1, PLINTH_X1, FH - 2], [81, 33, 66, 12], [80, 57, 67, 17], [136, 0, 12, 11]];
+  const CONTROL_REGIONS = [[1, 1, PLINTH_X1, FH - 2], [81, 33, 66, 14], [80, 57, 67, 17], [136, 0, 12, 11]];
 
   // ---------------------------------------------------------------------------
   // Helpers
@@ -85,6 +88,8 @@
   const IN_APP = !!(window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.vinyl);
   if (IN_APP) document.body.classList.add('app');   // the app sizes the window; the canvas fills it
   let curScale = 2, MINI = false, STYLE = 'album', MENUBAR = false;   // settings from the app
+  let HINT = false, UPDATE = '', UPDATE_AT = -1e9;                       // first-run tips; newer version on GitHub
+  const ACTION = { x: 82, y: 34, w: 63, h: 12 };                       // button shown when Spotify needs setting up
   function setScale(s) {
     if (IN_APP) return;
     curScale = s; cv.style.width = W * s + 'px'; cv.style.height = H * s + 'px';
@@ -416,7 +421,7 @@
   // holdUntil: after a click here, Spotify's next report may still be the old one; trust the click until then.
   // hold: the same idea for each switch, keyed by what was changed here.
   const S = {
-    running: false, authorized: true, state: 'stopped', track: null, pos: 0, posAt: 0, recents: [], heard: false, holdUntil: 0,
+    running: false, installed: true, authorized: true, state: 'stopped', track: null, pos: 0, posAt: 0, recents: [], heard: false, holdUntil: 0,
     volume: 50, shuffle: false, repeat: false,
     hold: { volume: 0, shuffle: 0, repeat: 0 },
   };
@@ -542,6 +547,14 @@
       run([stepLift(0.1), stepArmRest(0.25), stepOut(0.3, dir === 'next' ? -1 : 1)]);
     }
   }
+  const needsSetup = () => S.heard && (!S.running || !S.authorized);
+  const actionLabel = () => (!S.installed ? 'GET SPOTIFY' : !S.running ? 'OPEN SPOTIFY' : 'ALLOW ACCESS');
+  function setHint(on) {
+    HINT = on;
+    // While the tips show, a click anywhere must reach the page (and not drag the window) to close them.
+    if (bridge) bridge.postMessage({ cmd: 'regions', rects: on ? [[0, 0, W, H]] : CONTROL_REGIONS });
+  }
+  function closeHint() { if (HINT) { setHint(false); send({ cmd: 'hintSeen' }); } }
   function togglePlay() {
     if (!S.running) { send({ cmd: 'openSpotify' }); return; }
     if (!S.authorized) { send({ cmd: 'openSettings' }); return; }
@@ -730,8 +743,10 @@
     if (hover.kind === 'close') return MENUBAR ? 'HIDE' : 'QUIT';
     if (hover.kind === 'grip') return 'DRAG TO RESIZE';
     if (!S.heard) return 'LOADING';
+    if (!S.installed) return 'NO SPOTIFY';
     if (!S.running) return 'SPOTIFY CLOSED';
     if (!S.authorized) return 'NEEDS ACCESS';
+    if (UPDATE && performance.now() - UPDATE_AT < 8000 && !hover.kind) return 'NEW VERSION';
     if (seek.active && S.track) return 'SEEK ' + fmt(progressForAngle(seek.angle) * S.track.duration / 1000);
     if (jogging() && recDrag.moved) {
       const d = recDrag.jogPos - recDrag.jogStart;
@@ -751,8 +766,9 @@
     const f = flippedTrack();
     if (f) return backOf(f);
     if (!S.heard) return ['Vinyl', 'Waking up'];
-    if (!S.running) return ['Open Spotify', 'Click the platter'];
-    if (!S.authorized) return ['Allow control', 'Click the platter'];
+    if (!S.installed) return ['Spotify not found', 'Get the Mac app'];
+    if (!S.running) return ['Spotify is closed', 'Open it to start'];
+    if (!S.authorized) return ['Needs access', 'Let Vinyl control Spotify'];
     if (D.track) return [D.track.name || 'Unknown', D.track.artist || ''];
     return ['Nothing playing', 'Pick a song'];
   }
@@ -787,6 +803,14 @@
     const right = hasTrack ? fmt(dur) : '-:--';
     tiny(left, BAR.x, 43, C.dim);
     tiny(right, BAR.x + BAR.w - tinyWidth(right), 43, C.dim);
+
+    if (needsSetup()) {   // one clear button instead of an empty progress bar
+      const hov = hover.kind === 'action', lab = actionLabel();
+      fillRect(ACTION.x - 1, ACTION.y - 1, ACTION.w + 2, ACTION.h + 2, C.panel);
+      fillRect(ACTION.x, ACTION.y, ACTION.w, ACTION.h, hov ? C.text : C.accent);
+      fillRect(ACTION.x + 1, ACTION.y + ACTION.h - 1, ACTION.w - 2, 1, C.line);
+      tiny(lab, ACTION.x + ((ACTION.w - tinyWidth(lab)) >> 1), ACTION.y + 4, C.panel);
+    }
 
     tiny('RECENT', PX, 52, C.dim);
     for (let i = 0; i < SLV.n; i++) {
@@ -828,6 +852,20 @@
     px(r, 72, c); px(r - 2, 74, c); px(r, 74, c);
   }
 
+  const HINT_LINES = [['CLICK', 'PLAY/PAUSE'], ['HOLD+TURN', 'SEEK'], ['SWIPE', 'SKIP'], ['RIGHT-CLICK', 'MENU']];
+  function drawHint() {   // first-run tips card, closed by any click or key
+    const fw = frameW(), w = Math.min(fw - 8, 76), h = 52, x0 = (fw - w) >> 1, y0 = (FH - h) >> 1;
+    fillRect(x0 + 2, y0 + 2, w, h, C.shadow);
+    fillRect(x0, y0, w, h, C.accent);
+    fillRect(x0 + 1, y0 + 1, w - 2, h - 2, C.panel);
+    tiny('HOW TO PLAY', x0 + ((w - tinyWidth('HOW TO PLAY')) >> 1), y0 + 4, C.accent);
+    HINT_LINES.forEach(([a, b], i) => {
+      const y = y0 + 13 + i * 8;
+      tiny(a, x0 + 4, y, C.text);
+      tiny(b, x0 + w - 4 - tinyWidth(b), y, C.dim);
+    });
+    tiny('CLICK TO START', x0 + ((w - tinyWidth('CLICK TO START')) >> 1), y0 + h - 7, C.accent);
+  }
   function render(now) {
     colors();
     drawFrame();
@@ -841,6 +879,7 @@
     if (D.flip.id && D.flip.dir === -1 && now - D.flip.at > FLIP_MS) D.flip.id = null;
     if (D.flip.id && !D.recents.some((r) => r.id === D.flip.id)) D.flip.id = null;
     drawGrip();
+    if (HINT) drawHint();
     g.putImageData(frame, 0, 0);
   }
 
@@ -924,6 +963,7 @@
         const i = Math.floor((x - SLV.x + 1) / SLV.step);
         if (i >= 0 && i < SLV.n && D.recents[i]) return { kind: 'sleeve', i };
       }
+      if (needsSetup() && inRect(x, y, ACTION.x, ACTION.y, ACTION.w, ACTION.h)) return { kind: 'action' };
       if (x >= BAR.x - 1 && x <= BAR.x + BAR.w && y >= BAR.y - 3 && y <= BAR.y + BAR.h + 3) return { kind: 'bar' };
     }
     const [nx, ny] = needleAt(D.arm);
@@ -935,6 +975,7 @@
   cv.addEventListener('pointerdown', (e) => {
     if (e.button !== 0) return;
     Sound.unlock();
+    if (HINT) { closeHint(); return; }
     const [x, y] = artPoint(e), h = hitTest(x, y);
     down = h;
     cv.setPointerCapture(e.pointerId);
@@ -963,7 +1004,7 @@
       return;
     }
     const h = hitTest(x, y);
-    hover.kind = ['sleeve', 'close', 'grip', 'shuffle', 'repeat', 'knob'].includes(h.kind) ? h.kind : null;
+    hover.kind = ['sleeve', 'close', 'grip', 'shuffle', 'repeat', 'knob', 'action'].includes(h.kind) ? h.kind : null;
     hover.i = h.i ?? -1;
     cv.style.cursor = h.kind === 'grip' ? 'nwse-resize' : h.kind === 'knob' ? 'ns-resize' : h.kind ? 'pointer' : 'default';
   });
@@ -993,6 +1034,7 @@
       const h = hitTest(x, y);
       const same = h.kind === down.kind;
       if (same && h.kind === 'close') send({ cmd: 'close' });
+      if (same && h.kind === 'action') togglePlay();
       if (same && (h.kind === 'shuffle' || h.kind === 'repeat')) toggleSwitch(h.kind);
       if (same && h.kind === 'sleeve' && h.i === down.i) {   // first click turns it over, second plays it
         const r = D.recents[h.i];
@@ -1030,6 +1072,7 @@
 
   addEventListener('keydown', (e) => {
     Sound.unlock();
+    if (HINT && !e.metaKey) { closeHint(); return; }
     if (e.metaKey && (e.key === '=' || e.key === '+')) { e.preventDefault(); send({ cmd: 'bigger' }); }
     else if (e.metaKey && e.key === '-') { e.preventDefault(); send({ cmd: 'smaller' }); }
     else if (e.metaKey) return;
@@ -1064,6 +1107,7 @@
         const now = performance.now(), est = curPos(), t = m.track || null;
         const same = t && S.track && t.id === S.track.id;
         S.running = !!m.running; S.authorized = m.authorized !== false; S.heard = true;
+        S.installed = m.installed !== false;
         if (!(same && now < S.holdUntil)) {
           S.state = m.state || 'stopped';
           if (!same || S.state !== 'playing' || Math.abs(est - (m.position || 0)) > 0.75) { S.pos = m.position || 0; S.posAt = now; }
@@ -1079,6 +1123,8 @@
         D.pingAt = performance.now();
       } else if (m.type === 'settings') {
         if (m.crackle) Sound.setLevel(m.crackle);
+        if (typeof m.hint === 'boolean' && m.hint !== HINT) setHint(m.hint);
+        if (typeof m.update === 'string' && m.update !== UPDATE) { UPDATE = m.update; if (UPDATE) UPDATE_AT = performance.now(); }
         if (typeof m.mini === 'boolean') { MINI = m.mini; document.body.classList.toggle('mini', MINI); }
         if (m.style) STYLE = m.style;
         if (typeof m.menuBar === 'boolean') MENUBAR = m.menuBar;
@@ -1099,7 +1145,8 @@
     ];
     const q = new URLSearchParams(location.search);
     let i = 0, state = 'playing', pos = 3, last = performance.now(), recents = [];
-    let running = q.get('mode') !== 'closed', authorized = q.get('mode') !== 'denied';
+    let running = !['closed', 'missing'].includes(q.get('mode')), authorized = q.get('mode') !== 'denied';
+    let installed = q.get('mode') !== 'missing';
     const levels = ['off', 'soft', 'loud'];
     let demoScale = Number(q.get('scale')) || 4;
     let level = 'soft', volume = 64, shuffle = false, repeat = true;
@@ -1123,7 +1170,7 @@
     }
     function push() {
       Vinyl.receive({
-        type: 'state', running, authorized, state: running && authorized ? state : 'stopped',
+        type: 'state', running, authorized, installed, state: running && authorized ? state : 'stopped',
         track: running && authorized ? obj(tracks[i]) : null, position: pos, recents: recents.map(obj),
         volume, shuffle, repeat,
       });
@@ -1142,7 +1189,8 @@
         case 'prev': if (pos > 3) pos = 0; else change(i - 1); break;
         case 'seek': pos = o.pos; break;
         case 'play': { const k = tracks.findIndex((t) => t.id === o.id); if (k >= 0) change(k); break; }
-        case 'openSpotify': running = true; break;
+        case 'openSpotify': if (installed) running = true; break;
+        case 'hintSeen': break;
         case 'openSettings': authorized = true; break;
         case 'bigger': demoScale = Math.min(8, demoScale + 1); setScale(demoScale); break;
         case 'smaller': demoScale = Math.max(2, demoScale - 1); setScale(demoScale); break;
@@ -1163,7 +1211,7 @@
       p.textContent = 'Demo mode. Click the record to pause, hold and turn it to move through the song, drag the arm to seek. Keys: M sounds, I mini mode, T style, S shuffle, R repeat, Up/Down volume.';
       document.body.appendChild(p);
       tracks.forEach((t, k) => Vinyl.receive({ type: 'art', url: 'demo:' + t.id, data: art(t, k) }));
-      Vinyl.receive({ type: 'settings', scale: demoScale, crackle: level, mini, style });
+      Vinyl.receive({ type: 'settings', scale: demoScale, crackle: level, mini, style, hint: q.get('hint') === '1', update: q.get('update') || '' });
       setTimeout(tick, 500);
       setInterval(tick, 1000);
     }

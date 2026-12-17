@@ -247,6 +247,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     /// Window width in art pixels: the whole player, or only the turntable in mini mode.
     private var artW: Int { mini ? miniArtWidth : artWidth }
 
+    private var hintSeen: Bool {
+        get { defaults.bool(forKey: "hintSeen") }
+        set { defaults.set(newValue, forKey: "hintSeen") }
+    }
+    private var spotifyInstalled = true
+    private var update: (version: String, url: URL)?
+    private var updateTimer: Timer?
     private var lastSnap = Snapshot()
     private var lastSnapAt = Date()
     private var statusItem: NSStatusItem?
@@ -308,6 +315,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         if menuBar { setMenuBar(true) }
 
         timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in self?.poll() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in self?.checkForUpdate(manual: false) }
+        updateTimer = Timer.scheduledTimer(withTimeInterval: 6 * 3600, repeats: true) { [weak self] _ in
+            self?.checkForUpdate(manual: false)
+        }
         if let path = ProcessInfo.processInfo.environment["VINYL_SNAPSHOT"] { scheduleSnapshot(to: path) }
         // Spotify announces track and play/pause changes; react at once instead of waiting for the timer.
         DistributedNotificationCenter.default().addObserver(
@@ -573,9 +584,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     /// Sends the latest Spotify state to the page, with the position moved on to now.
     private func pushState() {
         let snap = lastSnap
+        if !snap.running {   // only worth asking while Spotify is closed
+            spotifyInstalled = NSWorkspace.shared.urlForApplication(withBundleIdentifier: spotifyBundleID) != nil
+        }
         let elapsed = snap.state == "playing" ? Date().timeIntervalSince(lastSnapAt) : 0
         var message: [String: Any] = [
-            "type": "state", "running": snap.running, "authorized": snap.authorized,
+            "type": "state", "running": snap.running, "authorized": snap.authorized, "installed": spotifyInstalled,
             "state": snap.state, "position": snap.position + elapsed,
             "recents": recents.map(\.json),
         ]
@@ -600,7 +614,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     }
 
     private func sendSettings() {
-        sendToPage(["type": "settings", "scale": scale, "crackle": crackle, "mini": mini, "style": style, "menuBar": menuBar])
+        sendToPage(["type": "settings", "scale": scale, "crackle": crackle, "mini": mini, "style": style, "menuBar": menuBar,
+                    "hint": !hintSeen, "update": update?.version ?? ""])
     }
 
     // MARK: Album art (downloaded here, shrunk to 64x64, handed to the page as a data URL)
@@ -678,6 +693,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             }
         case "openSpotify":
             openSpotify()
+        case "hintSeen":
+            hintSeen = true
         case "openSettings":
             if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation") {
                 NSWorkspace.shared.open(url)
@@ -712,7 +729,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     }
 
     private func openSpotify() {
-        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: spotifyBundleID) else { return }
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: spotifyBundleID) else {
+            if let page = URL(string: "https://www.spotify.com/download/mac/") { NSWorkspace.shared.open(page) }
+            return
+        }
         let config = NSWorkspace.OpenConfiguration()
         config.activates = false
         NSWorkspace.shared.openApplication(at: url, configuration: config) { [weak self] _, _ in
@@ -795,7 +815,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             statusItem?.menu = nil                  // so the next left click toggles again
             return
         }
-        if window.isVisible { window.orderOut(nil) } else { summon(move: !isOnAnyScreen()) }
+        // Showing on the screen you are using: hide only when it is already there; otherwise bring it here.
+        let here = screenUnderMouse()
+        if window.isVisible, window.isOnActiveSpace, here == nil || window.screen == here {
+            window.orderOut(nil)
+        } else {
+            summon(move: true)
+        }
+    }
+
+    // MARK: Updates
+
+    private static let releasesAPI = URL(string: "https://api.github.com/repos/aliefedinler/vinyl-player/releases/latest")!
+
+    /// Asks GitHub for the latest release, at most every 12 hours unless asked from the menu.
+    /// Sends nothing about the user: a plain request with a generic user agent.
+    private func checkForUpdate(manual: Bool) {
+        let last = defaults.double(forKey: "updateCheckedAt")
+        if !manual, Date().timeIntervalSince1970 - last < 12 * 3600, update == nil { return }
+        var req = URLRequest(url: Self.releasesAPI, timeoutInterval: 15)
+        req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        req.setValue("Vinyl", forHTTPHeaderField: "User-Agent")
+        URLSession.shared.dataTask(with: req) { [weak self] data, response, _ in
+            let ok = (response as? HTTPURLResponse)?.statusCode == 200
+            let json = ok ? data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } : nil
+            DispatchQueue.main.async {
+                guard let self else { return }
+                guard let json, let tag = json["tag_name"] as? String,
+                      let page = (json["html_url"] as? String).flatMap(URL.init(string:)),
+                      page.scheme == "https", page.host == "github.com" else {
+                    if manual { self.showProblem("Check for updates", "Could not reach GitHub. Try again later.") }
+                    return
+                }
+                self.defaults.set(Date().timeIntervalSince1970, forKey: "updateCheckedAt")
+                let latest = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
+                let current = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
+                let newer = latest.compare(current, options: .numeric) == .orderedDescending
+                self.update = newer ? (latest, page) : nil
+                self.sendSettings()
+                if manual {
+                    if newer { NSWorkspace.shared.open(page) }
+                    else { self.showProblem("Check for updates", "Vinyl \(current) is the latest version.") }
+                }
+            }
+        }.resume()
     }
 
     /// Spins the menu bar record while Spotify plays (8 frames a second), still otherwise.
@@ -846,6 +909,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
 
     private func makeMenu() -> NSMenu {
         let menu = NSMenu()
+        if let update {
+            menu.addItem(MenuAction("Update to Vinyl \(update.version)…") { NSWorkspace.shared.open(update.url) })
+            menu.addItem(.separator())
+        }
         menu.addItem(MenuAction("Bigger", key: "=") { [unowned self] in self.setScale(self.scale + 1) })
         menu.addItem(MenuAction("Smaller", key: "-") { [unowned self] in self.setScale(self.scale - 1) })
         let size = NSMenuItem(title: "Size: \(scale)x on this screen", action: nil, keyEquivalent: "")
@@ -873,6 +940,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
                                 checked: login == .enabled) { [unowned self] in self.toggleOpenAtLogin() })
         menu.addItem(MenuAction("Menu bar mode", checked: menuBar) { [unowned self] in self.setMenuBar(!self.menuBar) })
         menu.addItem(MenuAction("Open Spotify") { [unowned self] in self.openSpotify() })
+        menu.addItem(MenuAction("Show tips") { [unowned self] in self.hintSeen = false; self.sendSettings() })
+        menu.addItem(MenuAction("Check for updates…") { [unowned self] in self.checkForUpdate(manual: true) })
         menu.addItem(.separator())
         menu.addItem(MenuAction("Quit Vinyl") { NSApp.terminate(nil) })
         return menu
