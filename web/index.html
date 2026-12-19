@@ -89,6 +89,7 @@
   if (IN_APP) document.body.classList.add('app');   // the app sizes the window; the canvas fills it
   let curScale = 2, MINI = false, STYLE = 'album', MENUBAR = false;   // settings from the app
   let HINT = false, UPDATE = '', UPDATE_AT = -1e9;                       // first-run tips; newer version on GitHub
+  let NOTICE = '', NOTICE_AT = -1e9;   // short message in the status line, e.g. CANCELLED
   const ACTION = { x: 82, y: 34, w: 63, h: 12 };                       // button shown when Spotify needs setting up
   function setScale(s) {
     if (IN_APP) return;
@@ -301,7 +302,7 @@
   // ---------------------------------------------------------------------------
   const Sound = (() => {
     const LV = { off: 0, soft: 0.45, loud: 1.0 };
-    let ac = null, master = null, crackGain = null, level = 'soft', on = false, scr = null;
+    let ac = null, master = null, crackGain = null, level = 'soft', on = false;
     function ensure() {
       if (ac) { if (ac.state === 'suspended') ac.resume().catch(() => {}); return true; }
       const AC = window.AudioContext || window.webkitAudioContext;
@@ -327,24 +328,6 @@
         }
       }
       return b;
-    }
-    // A looping "groove" (a gliding buzzy tone plus noise) whose speed, brightness and volume
-    // follow the hand. Speeding up and slowing down through zero gives the scratch sound.
-    function scratchVoice() {
-      if (scr) return scr;
-      const sr = ac.sampleRate, n = Math.floor(sr * 2), b = ac.createBuffer(1, n, sr), d = b.getChannelData(0);
-      let ph = 0, lp = 0;
-      for (let i = 0; i < n; i++) {
-        const t = i / sr;
-        ph += (140 * (1 + 0.25 * Math.sin(TAU * 1.3 * t))) / sr;
-        const w = Math.random() * 2 - 1; lp += (w - lp) * 0.3;
-        d[i] = (((ph % 1) * 2 - 1) * 0.6 + lp * 0.5) * (0.55 + 0.45 * Math.sin(TAU * 4.5 * t));
-      }
-      const src = ac.createBufferSource(); src.buffer = b; src.loop = true; src.playbackRate.value = 0.01;
-      const filt = ac.createBiquadFilter(); filt.type = 'bandpass'; filt.Q.value = 1.4; filt.frequency.value = 600;
-      const gain = ac.createGain(); gain.gain.value = 0;
-      src.connect(filt).connect(gain).connect(master); src.start();
-      return (scr = { src, filt, gain });
     }
     function noiseBurst(dur, f0, f1, peak) {
       const t = ac.currentTime, n = Math.floor(ac.sampleRate * dur), b = ac.createBuffer(1, n, ac.sampleRate), d = b.getChannelData(0);
@@ -376,27 +359,6 @@
         noiseBurst(0.05, 3000, 1200, 0.15);
       },
       whoosh(v = 1) { if (!LV[level] || !ensure()) return; noiseBurst(0.35, 300, 1800, 0.05 * v); },
-      // Hand on the record: speed is how fast the surface moves, in art pixels per second.
-      scratch(speed) {
-        if (!scr && (!speed || !LV[level] || !ensure())) return;
-        const v = scratchVoice(), t = ac.currentTime, a = Math.min(1, Math.abs(speed) / 90);
-        v.src.playbackRate.setTargetAtTime(Math.max(0.01, Math.min(3, Math.abs(speed) / 70)), t, 0.012);
-        v.filt.frequency.setTargetAtTime(350 + 2600 * a, t, 0.012);
-        v.gain.gain.setTargetAtTime(0.32 * a, t, 0.015);
-      },
-      // A quick back-and-forth "wika", for skips that do not come from dragging the record.
-      scratchShot() {
-        if (!LV[level] || !ensure()) return;
-        const v = scratchVoice(), t = ac.currentTime;
-        const r = v.src.playbackRate, f = v.filt.frequency, g = v.gain.gain;
-        for (const p of [r, f, g]) { p.cancelScheduledValues(t); p.setValueAtTime(p.value, t); }
-        r.linearRampToValueAtTime(2.4, t + 0.06); r.linearRampToValueAtTime(0.05, t + 0.12);
-        r.linearRampToValueAtTime(1.7, t + 0.17); r.linearRampToValueAtTime(0.05, t + 0.26);
-        f.linearRampToValueAtTime(2800, t + 0.06); f.linearRampToValueAtTime(500, t + 0.12);
-        f.linearRampToValueAtTime(2200, t + 0.17); f.linearRampToValueAtTime(400, t + 0.26);
-        g.linearRampToValueAtTime(0.34, t + 0.03); g.linearRampToValueAtTime(0.05, t + 0.12);
-        g.linearRampToValueAtTime(0.28, t + 0.15); g.linearRampToValueAtTime(0, t + 0.28);
-      },
     };
   })();
 
@@ -538,7 +500,7 @@
     D.lift = approach(D.lift, liftTarget, dt * 10);
     if (!recDrag.active) { D.ox *= Math.pow(0.0005, dt); if (Math.abs(D.ox) < 0.4) D.ox = 0; }
   }
-  function scratchSkip() { Sound.scratchShot(); if (D.present) D.omega = -OMEGA * 4; }
+  function scratchSkip() { if (D.present) D.omega = -OMEGA * 4; }   // a quick spin back, without sound
   function fling(dir, byHand = false) {
     send({ cmd: dir });
     if (D.present && !busy() && wantTrack()) {
@@ -742,6 +704,7 @@
     if (flippedTrack()) return 'CLICK TO PLAY';
     if (hover.kind === 'close') return MENUBAR ? 'HIDE' : 'QUIT';
     if (hover.kind === 'grip') return 'DRAG TO RESIZE';
+    if (NOTICE && performance.now() - NOTICE_AT < 2500) return NOTICE;
     if (!S.heard) return 'LOADING';
     if (!S.installed) return 'NO SPOTIFY';
     if (!S.running) return 'SPOTIFY CLOSED';
@@ -765,6 +728,7 @@
     }
     const f = flippedTrack();
     if (f) return backOf(f);
+    if ((jogging() && recDrag.moved) || seek.active) return [(S.track && S.track.name) || '', 'Esc cancels'];
     if (!S.heard) return ['Vinyl', 'Waking up'];
     if (!S.installed) return ['Spotify not found', 'Get the Mac app'];
     if (!S.running) return ['Spotify is closed', 'Open it to start'];
@@ -920,8 +884,6 @@
         const end = (S.track.duration || 0) / 1000;
         recDrag.jogPos = clamp(recDrag.jogPos + recDrag.turn * 6 * (1 + Math.min(5, w / 4)), 0, end);
       }
-      recDrag.speed += (recDrag.dist / Math.max(dt, 1e-3) - recDrag.speed) * Math.min(1, dt * 25);
-      Sound.scratch(recDrag.speed);
       recDrag.turn = 0; recDrag.dist = 0;
     } else {
       const spin = S.running && S.state === 'playing' ? OMEGA : 0;
@@ -1008,8 +970,19 @@
     hover.i = h.i ?? -1;
     cv.style.cursor = h.kind === 'grip' ? 'nwse-resize' : h.kind === 'knob' ? 'ns-resize' : h.kind ? 'pointer' : 'default';
   });
+  // Stops a record turn or tonearm drag without moving the song.
+  function cancelDrag() {
+    if (!seek.active && !(recDrag.active && recDrag.moved)) return false;
+    seek.active = false;
+    recDrag.active = false; recDrag.jogPos = recDrag.jogStart = null;
+    down = null;
+    NOTICE = 'CANCELLED'; NOTICE_AT = performance.now();
+    return true;
+  }
   function pointerEnd(e) {
     const [x, y] = artPoint(e);
+    const r = cv.getBoundingClientRect();
+    if ((e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) && cancelDrag()) return;
     if (knob.active) {
       knob.active = false;
       setVolume(S.volume, true);
@@ -1022,7 +995,6 @@
       }
     } else if (recDrag.active) {
       recDrag.active = false;
-      Sound.scratch(0);
       if (!recDrag.moved) togglePlay();
       else if (recDrag.jogPos !== null && Math.abs(recDrag.jogPos - recDrag.jogStart) >= 0.5) {
         const pos = recDrag.jogPos;
@@ -1050,7 +1022,7 @@
     down = null;
   }
   cv.addEventListener('pointerup', pointerEnd);
-  cv.addEventListener('pointercancel', () => { seek.active = false; recDrag.active = false; recDrag.jogPos = recDrag.jogStart = null; knob.active = false; Sound.scratch(0); down = null; });
+  cv.addEventListener('pointercancel', () => { seek.active = false; recDrag.active = false; recDrag.jogPos = recDrag.jogStart = null; knob.active = false; down = null; });
   cv.addEventListener('pointerleave', () => { if (!down) { hover.kind = null; cv.style.cursor = 'default'; } });
 
   let wheelAcc = 0, wheelAt = 0, wheelLock = 0;
@@ -1072,6 +1044,7 @@
 
   addEventListener('keydown', (e) => {
     Sound.unlock();
+    if (e.key === 'Escape' && cancelDrag()) { e.preventDefault(); return; }
     if (HINT && !e.metaKey) { closeHint(); return; }
     if (e.metaKey && (e.key === '=' || e.key === '+')) { e.preventDefault(); send({ cmd: 'bigger' }); }
     else if (e.metaKey && e.key === '-') { e.preventDefault(); send({ cmd: 'smaller' }); }

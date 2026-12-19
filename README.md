@@ -36,22 +36,22 @@ The first time it runs, macOS asks whether Vinyl may control Spotify. Click OK. 
 ## Controls
 
 - Click the record: play or pause.
-- Hold the record and turn it: clockwise moves forward in the song, counter-clockwise moves back. The faster you turn, the further it goes. The time shows while you turn and the song jumps there when you let go.
+- Hold the record and turn it: clockwise moves forward in the song, counter-clockwise moves back. The faster you turn, the further it goes. The time shows while you turn and the song jumps there when you let go. To cancel, press Esc before you let go, let go outside the window, or turn back to where you started.
 - Swipe two fingers on the trackpad, or press Left/Right: next or previous song.
-- Drag the tonearm, or click the progress bar: jump within the song.
+- Drag the tonearm, or click the progress bar: jump within the song. Esc, or letting go outside the window, cancels a tonearm drag.
 - Click a sleeve under Recent: it turns over and shows the song, album and artist. Click it again to play that song. It turns back after a few seconds, or when you click elsewhere.
 - Volume knob (bottom right of the turntable): drag up or down, or scroll over it. Up and Down arrows also work.
 - Shuffle and repeat switches (top left of the turntable): click to turn on or off. A lit lamp means on.
 - Drag anywhere else on the window: move it.
 - Resize: drag the dots in the bottom-right corner, pinch on the trackpad, or press Cmd + and Cmd -. Each screen remembers its own size, so the player can be big on a large monitor and small on the laptop.
 - Lost the window? Click Vinyl in the Dock: it blinks where it is. Click again within 4 seconds and it comes to the screen under your pointer. Right-click the Dock icon for Bring Window Here.
-- Scratch: while you hold and turn the record it stops under your hand and scratches with your movement (the sound is made by the app; Spotify's audio does not change). Skips get a short scratch too.
+- While you hold and turn the record, it stops under your hand. Vinyl makes no scratch sound.
 - Right-click the player: update (when a new version is out), bigger, smaller, bring window here, mini mode, turntable style, sounds (off, soft, loud), keep on top, open at login, menu bar mode, open Spotify, show tips, check for updates, quit.
 - Mini mode shows only the turntable.
 - Turntable styles: album colors (follows the record), wood, chrome or black.
 - Menu bar mode: Vinyl leaves the Dock and puts a small record in the menu bar that spins while music plays. Click it to bring the player to the screen you are on, or to hide it when it is already there; right-click it for the menu. The X on the player hides it instead of quitting.
 - Open at login: starts Vinyl when you log in. macOS may ask you to approve it in System Settings > General > Login Items.
-- Keys: Space play/pause, Left/Right skip, Up/Down volume, S shuffle, R repeat, I mini mode, T turntable style, M sound level (crackle and scratches).
+- Keys: Space play/pause, Left/Right skip, Up/Down volume, S shuffle, R repeat, I mini mode, T turntable style, Esc cancel a turn or tonearm drag, M sound level (crackle and needle drop).
 
 ## Privacy
 
